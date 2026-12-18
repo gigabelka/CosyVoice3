@@ -153,10 +153,12 @@ class TransformerLM(torch.nn.Module):
             decoded_tokens: List,
             sampling: int,
             ignore_eos: bool = True,
+            sampling_options: dict | None = None,
     ):
         if ignore_eos is True:
             weighted_scores[self.speech_token_size] = -float('inf')
-        top_ids = self.sampling(weighted_scores, decoded_tokens, sampling)
+        options = sampling_options or {}
+        top_ids = self.sampling(weighted_scores, decoded_tokens, sampling, **options)
         return top_ids
 
     @torch.inference_mode()
@@ -469,6 +471,7 @@ class Qwen2LM(TransformerLM):
             max_token_text_ratio: float = 20,
             min_token_text_ratio: float = 2,
             uuid: str = '',
+            sampling_options: dict | None = None,
     ) -> Generator[torch.Tensor, None, None]:
         device = text.device
         text = torch.concat([prompt_text, text], dim=1)
@@ -498,12 +501,14 @@ class Qwen2LM(TransformerLM):
         max_len = int((text_len - prompt_text_len) * max_token_text_ratio)
 
         # 5. step by step decode
-        for token in self.inference_wrapper(lm_input, sampling, min_len, max_len, uuid):
+        for token in self.inference_wrapper(lm_input, sampling, min_len, max_len, uuid, sampling_options):
             yield token
 
     @torch.inference_mode()
-    def inference_wrapper(self, lm_input, sampling, min_len, max_len, uuid):
+    def inference_wrapper(self, lm_input, sampling, min_len, max_len, uuid, sampling_options=None):
         if hasattr(self, 'vllm'):
+            if sampling_options:
+                raise ValueError('Sampling overrides are not supported with vLLM')
             from vllm import SamplingParams, RequestOutput
             sampling_params = SamplingParams(top_k=sampling,
                                              stop_token_ids=self.stop_token_ids,
@@ -540,7 +545,9 @@ class Qwen2LM(TransformerLM):
                                                           masks=torch.tril(torch.ones((1, lm_input.shape[1], lm_input.shape[1]), device=lm_input.device)).to(torch.bool),
                                                           cache=cache)
                 logp = self.llm_decoder(y_pred[:, -1]).log_softmax(dim=-1)
-                top_ids = self.sampling_ids(logp.squeeze(dim=0), out_tokens, sampling, ignore_eos=True if i < min_len else False)
+                top_ids = self.sampling_ids(logp.squeeze(dim=0), out_tokens, sampling,
+                                            ignore_eos=True if i < min_len else False,
+                                            sampling_options=sampling_options)
                 if top_ids in self.stop_token_ids:
                     break
                 # in stream mode, yield token one by one

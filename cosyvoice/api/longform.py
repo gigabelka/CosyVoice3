@@ -7,6 +7,7 @@ import os
 import secrets
 import tempfile
 import threading
+from dataclasses import asdict
 from pathlib import Path
 from time import time
 
@@ -15,12 +16,24 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 
 from cosyvoice.cli.cosyvoice import CosyVoice3
 from cosyvoice.cli.longform import (
+    DEFAULT_BOUNDARY_OVERLAP_MS,
     DEFAULT_LEAD_SECONDS,
+    DEFAULT_TARGET_TOKENS,
+    MAX_BOUNDARY_OVERLAP_MS,
+    MAX_TARGET_TOKENS,
+    MAX_SEED,
+    MIN_BOUNDARY_OVERLAP_MS,
+    MIN_SEED,
+    MIN_TARGET_TOKENS,
+    SAMPLING_LIMITS,
     LongformError,
     LongformSession,
     is_pretrained_voice,
     is_saved_voice,
+    parse_longform_settings,
     prepare_longform_request,
+    sampling_defaults,
+    sampling_overrides_supported,
 )
 
 PAGE_PATH = Path(__file__).with_name('longform_player.html')
@@ -35,8 +48,22 @@ class LongformManager:
 
     def create(self, **kwargs):
         lead_seconds = kwargs.pop('lead_seconds', None) or DEFAULT_LEAD_SECONDS
+        settings = parse_longform_settings(
+            seed=kwargs.pop('seed', None),
+            flow_steps=kwargs.pop('flow_steps', None),
+            target_tokens=kwargs.pop('target_tokens', None),
+            boundary_overlap_ms=kwargs.pop('boundary_overlap_ms', None),
+            top_p=kwargs.pop('top_p', None),
+            top_k=kwargs.pop('top_k', None),
+            win_size=kwargs.pop('win_size', None),
+            tau_r=kwargs.pop('tau_r', None),
+        )
+        if settings.sampling.overrides() and not sampling_overrides_supported(self.model):
+            raise LongformError('LLM sampling overrides are not available for this model.')
+        kwargs['seed'] = settings.seed
+        kwargs['target_tokens'] = settings.target_tokens
         request = prepare_longform_request(self.model, **kwargs)
-        session = LongformSession(request, lead_seconds=lead_seconds)
+        session = LongformSession(request, lead_seconds=lead_seconds, settings=settings)
         session_id = secrets.token_urlsafe(18)
         now = time()
         with self._lock:
@@ -81,12 +108,37 @@ class LongformManager:
             {'value': 'cross_lingual', 'label': 'Cross-language voice cloning'},
             {'value': 'instruct2' if is_v3 else 'instruct', 'label': 'Natural-language control'},
         ])
+        defaults = sampling_defaults(self.model)
+        sampling_supported = sampling_overrides_supported(self.model) and bool(defaults)
+        llm = getattr(getattr(self.model, 'model', None), 'llm', None)
+        limits = {
+            'target_tokens': {'min': MIN_TARGET_TOKENS, 'max': MAX_TARGET_TOKENS, 'step': 1},
+            'boundary_overlap_ms': {'min': MIN_BOUNDARY_OVERLAP_MS, 'max': MAX_BOUNDARY_OVERLAP_MS, 'step': 1},
+            'top_p': {'min': SAMPLING_LIMITS['top_p'][0], 'max': SAMPLING_LIMITS['top_p'][1], 'step': 0.01},
+            'top_k': {'min': SAMPLING_LIMITS['top_k'][0], 'max': SAMPLING_LIMITS['top_k'][1], 'step': 1},
+            'win_size': {'min': SAMPLING_LIMITS['win_size'][0], 'max': SAMPLING_LIMITS['win_size'][1], 'step': 1},
+            'tau_r': {'min': SAMPLING_LIMITS['tau_r'][0], 'max': SAMPLING_LIMITS['tau_r'][1], 'step': 0.01},
+        }
         return {
             'modes': modes,
             'pretrained_voices': pretrained,
             'saved_voices': [voice for voice, info in voices.items()
                              if is_saved_voice(info) and not voice.startswith('longform-')],
             'is_cosyvoice3': is_v3,
+            'defaults': {
+                'seed': None,
+                'target_tokens': DEFAULT_TARGET_TOKENS,
+                'boundary_overlap_ms': DEFAULT_BOUNDARY_OVERLAP_MS,
+                'sampling': defaults,
+            },
+            'limits': limits,
+            'seed_range': {'min': MIN_SEED, 'max': MAX_SEED},
+            'sampling_supported': sampling_supported,
+            'model': {
+                'precision': 'fp16' if bool(getattr(self.model, 'fp16', False)) else 'fp32',
+                'tensorrt': bool(getattr(self.model, 'load_trt', False)),
+                'vllm': hasattr(llm, 'vllm'),
+            },
         }
 
 
@@ -96,7 +148,8 @@ def _safe_suffix(filename):
 
 
 async def _create_from_form(manager, *, tts_text, mode, spk_id, prompt_text, instruct_text,
-                            seed, lead_seconds, prompt_wav):
+                            seed, lead_seconds, prompt_wav, flow_steps=None, target_tokens=None,
+                            boundary_overlap_ms=None, top_p=None, top_k=None, win_size=None, tau_r=None):
     temporary = None
     try:
         reference = None
@@ -110,7 +163,9 @@ async def _create_from_form(manager, *, tts_text, mode, spk_id, prompt_text, ins
             reference = temporary
         return manager.create(mode=mode, tts_text=tts_text, spk_id=spk_id, prompt_text=prompt_text,
                               prompt_wav=reference, instruct_text=instruct_text, seed=seed,
-                              lead_seconds=lead_seconds)
+                              lead_seconds=lead_seconds, flow_steps=flow_steps, target_tokens=target_tokens,
+                              boundary_overlap_ms=boundary_overlap_ms, top_p=top_p, top_k=top_k,
+                              win_size=win_size, tau_r=tau_r)
     finally:
         if temporary:
             try:
@@ -143,12 +198,21 @@ def build_longform_router(manager):
         instruct_text: str = Form(''),
         seed: int | None = Form(None),
         lead_seconds: float | None = Form(None),
+        flow_steps: str | None = Form(None),
+        target_tokens: str | None = Form(None),
+        boundary_overlap_ms: str | None = Form(None),
+        top_p: str | None = Form(None),
+        top_k: str | None = Form(None),
+        win_size: str | None = Form(None),
+        tau_r: str | None = Form(None),
         prompt_wav: UploadFile | None = File(None),
     ):
         try:
             session_id, session = await _create_from_form(
                 manager, tts_text=tts_text, mode=mode, spk_id=spk_id, prompt_text=prompt_text,
                 instruct_text=instruct_text, seed=seed, lead_seconds=lead_seconds, prompt_wav=prompt_wav,
+                flow_steps=flow_steps, target_tokens=target_tokens, boundary_overlap_ms=boundary_overlap_ms,
+                top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
             )
         except LongformError as error:
             _json_error(error)
@@ -160,6 +224,7 @@ def build_longform_router(manager):
             'sample_rate': session.sample_rate,
             'segments': len(session.request.segments),
             'lead_seconds': session.lead_seconds,
+            'settings': asdict(session.settings),
         }
 
     @router.post('/longform/stream')
@@ -171,12 +236,21 @@ def build_longform_router(manager):
         instruct_text: str = Form(''),
         seed: int | None = Form(None),
         lead_seconds: float | None = Form(None),
+        flow_steps: str | None = Form(None),
+        target_tokens: str | None = Form(None),
+        boundary_overlap_ms: str | None = Form(None),
+        top_p: str | None = Form(None),
+        top_k: str | None = Form(None),
+        win_size: str | None = Form(None),
+        tau_r: str | None = Form(None),
         prompt_wav: UploadFile | None = File(None),
     ):
         try:
             session_id, session = await _create_from_form(
                 manager, tts_text=tts_text, mode=mode, spk_id=spk_id, prompt_text=prompt_text,
                 instruct_text=instruct_text, seed=seed, lead_seconds=lead_seconds, prompt_wav=prompt_wav,
+                flow_steps=flow_steps, target_tokens=target_tokens, boundary_overlap_ms=boundary_overlap_ms,
+                top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
             )
         except LongformError as error:
             _json_error(error)
@@ -233,6 +307,8 @@ def build_longform_router(manager):
                     command = message.get('type') if isinstance(message, dict) else None
                     if command == 'credit':
                         session.add_credit(message.get('seconds', 0))
+                    elif command == 'underrun':
+                        session.report_underrun()
                     elif command == 'pause':
                         session.set_paused(True)
                     elif command == 'resume':

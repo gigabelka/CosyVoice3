@@ -5,26 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CosyVoice — Long text</title>
 <style>
-  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { margin: 0; padding: 20px; background: #f5f6f8; color: #1d2430; }
-  main { max-width: 900px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 20px 24px; box-shadow: 0 2px 12px #0001; }
+  :root {
+    color-scheme: dark;
+    font-family: system-ui, sans-serif;
+    --page: #0b0f14;
+    --card: #151b23;
+    --field: #0f141b;
+    --border: #344050;
+    --text: #e8edf3;
+    --muted: #9aa7b6;
+    --accent: #3b82f6;
+    --status: #1c2633;
+  }
+  body { margin: 0; padding: 20px; background: var(--page); color: var(--text); }
+  main { max-width: 900px; margin: 0 auto; background: var(--card); border: 1px solid #263140; border-radius: 12px; padding: 20px 24px; box-shadow: 0 2px 12px #0008; }
   h1 { font-size: 1.25rem; margin: 0 0 4px; }
-  .hint { color: #5b6574; margin: 0 0 18px; font-size: .9rem; }
+  .hint { color: var(--muted); margin: 0 0 18px; font-size: .9rem; }
   label { display: block; font-weight: 600; margin: 12px 0 4px; }
-  textarea, input[type=text], select { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #b9c1cc; border-radius: 6px; font: inherit; background: #fff; color: inherit; }
+  textarea, input[type=text], select { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit; background: var(--field); color: var(--text); }
   textarea { min-height: 180px; resize: vertical; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .advanced { margin-top: 16px; padding: 10px 14px 14px; border: 1px solid #263140; border-radius: 8px; background: #111720; }
+  .advanced summary { cursor: pointer; font-weight: 600; }
+  .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+  .settings-group { grid-column: 1 / -1; margin: 14px 0 0; padding-top: 10px; border-top: 1px solid #263140; color: var(--muted); font-size: .8rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .settings-group:first-child { margin-top: 8px; padding-top: 0; border-top: 0; }
+  .field-hint { margin-top: 3px; color: var(--muted); font-size: .78rem; }
+  .readonly { align-self: end; padding-bottom: 8px; color: var(--muted); font-size: .85rem; line-height: 1.45; }
+  .settings-actions { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
   .hidden { display: none !important; }
   .controls { display: flex; gap: 10px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
-  button { padding: 9px 18px; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; background: #2563eb; color: #fff; }
-  button.secondary { background: #e4e8ee; color: #1d2430; }
+  button { padding: 9px 18px; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; background: var(--accent); color: #fff; }
+  button.secondary { background: #2a3441; color: var(--text); }
   button:disabled { opacity: .5; cursor: default; }
-  .status { margin-top: 16px; padding: 12px; border-radius: 8px; background: #eef2f8; min-height: 1.3em; }
-  .status.error { background: #fde8e8; color: #8b1d1d; }
-  .segment { margin-top: 8px; color: #4a5565; font-size: .9rem; overflow-wrap: anywhere; }
-  .meter { height: 8px; border-radius: 4px; background: #dce2ea; margin-top: 10px; overflow: hidden; }
-  .meter > div { height: 100%; width: 0; background: #2563eb; transition: width .1s linear; }
-  @media (max-width: 650px) { .row { grid-template-columns: 1fr; } body { padding: 8px; } main { padding: 16px; } }
+  .status { margin-top: 16px; padding: 12px; border-radius: 8px; background: var(--status); min-height: 1.3em; }
+  .status.error { background: #3b1d22; color: #ffb4b4; }
+  .segment { margin-top: 8px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+  .meter { height: 8px; border-radius: 4px; background: #28323f; margin-top: 10px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--accent); transition: width .1s linear; }
+  @media (max-width: 650px) { .row, .settings-grid { grid-template-columns: 1fr; } body { padding: 8px; } main { padding: 16px; } }
 </style>
 </head>
 <body>
@@ -64,6 +83,77 @@
     <input id="instructText" type="text" placeholder="How the speech should sound.">
   </div>
 
+  <details class="advanced">
+    <summary>Generation settings</summary>
+    <div class="settings-grid">
+      <div class="settings-group">Reproducibility</div>
+      <div>
+        <label for="seed">Seed</label>
+        <input id="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random">
+        <div class="field-hint">Empty picks a random seed; the used value is shown below.</div>
+      </div>
+
+      <div class="settings-group">Speed and fidelity</div>
+      <div>
+        <label for="flowSteps">Synthesis quality</label>
+        <select id="flowSteps">
+          <option value="auto" selected>Auto (adaptive)</option>
+          <option value="10">10 steps - maximum quality</option>
+          <option value="9">9 steps</option>
+          <option value="8">8 steps</option>
+          <option value="7">7 steps</option>
+          <option value="6">6 steps</option>
+          <option value="5">5 steps</option>
+          <option value="4">4 steps</option>
+          <option value="3">3 steps</option>
+          <option value="2">2 steps</option>
+          <option value="1">1 step - minimum quality, fastest</option>
+        </select>
+        <div class="field-hint">Flow matching steps: more steps refine detail, fewer steps run faster.</div>
+      </div>
+      <div>
+        <label for="targetTokens">Segment size (tokens)</label>
+        <input id="targetTokens" type="number" min="32" max="240" step="1" value="120">
+        <div class="field-hint">Larger segments keep more prosody context; smaller segments start sooner.</div>
+      </div>
+      <div>
+        <label for="boundaryOverlapMs">Boundary overlap (ms)</label>
+        <input id="boundaryOverlapMs" type="number" min="0" max="50" step="1" value="10">
+        <div class="field-hint">Crossfade between segments. Too little may click, too much may smear.</div>
+      </div>
+
+      <div class="settings-group">LLM sampling</div>
+      <div>
+        <label for="topP">Top-p</label>
+        <input id="topP" type="number" min="0.05" max="1" step="0.01" value="0.8">
+        <div class="field-hint">Nucleus size: lower is more predictable, higher is more varied.</div>
+      </div>
+      <div>
+        <label for="topK">Top-k</label>
+        <input id="topK" type="number" min="1" max="100" step="1" value="25">
+        <div class="field-hint">Maximum candidates per speech token.</div>
+      </div>
+      <div>
+        <label for="winSize">Repeat window</label>
+        <input id="winSize" type="number" min="1" max="50" step="1" value="10">
+        <div class="field-hint">How many recent tokens are checked for repetition.</div>
+      </div>
+      <div>
+        <label for="tauR">Repeat threshold</label>
+        <input id="tauR" type="number" min="0" max="1" step="0.01" value="0.1">
+        <div class="field-hint">Repeat share that triggers resampling. Zero disables the check.</div>
+      </div>
+      <div id="samplingDisabled" class="field-hint hidden">LLM sampling overrides are not available with the loaded model backend.</div>
+
+      <div class="settings-group">Model (read-only)</div>
+      <div id="modelInfo" class="readonly">Precision and accelerators are shown after loading options.</div>
+      <div id="sessionInfo" class="readonly"></div>
+    </div>
+    <div class="settings-actions">
+      <button id="resetSettings" type="button" class="secondary">Reset defaults</button>
+    </div>
+  </details>
+
   <div class="controls">
     <button id="generate">Generate</button>
     <button id="pause" class="secondary" disabled>Pause</button>
@@ -78,7 +168,12 @@
 (function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const textEl = $('text'), modeEl = $('mode'), voiceRow = $('voiceRow'), voiceEl = $('voice');
+  const textEl = $('text'), modeEl = $('mode'), flowStepsEl = $('flowSteps');
+  const seedEl = $('seed'), targetTokensEl = $('targetTokens'), boundaryOverlapEl = $('boundaryOverlapMs');
+  const topPEl = $('topP'), topKEl = $('topK'), winSizeEl = $('winSize'), tauREl = $('tauR');
+  const samplingDisabledEl = $('samplingDisabled'), modelInfoEl = $('modelInfo'), sessionInfoEl = $('sessionInfo');
+  const resetSettingsBtn = $('resetSettings');
+  const voiceRow = $('voiceRow'), voiceEl = $('voice');
   const savedRow = $('savedRow'), savedEl = $('savedVoice'), referenceRow = $('referenceRow');
   const referenceEl = $('reference'), transcriptRow = $('transcriptRow'), promptEl = $('promptText');
   const instructionRow = $('instructionRow'), instructEl = $('instructText');
@@ -86,10 +181,69 @@
   const statusEl = $('status'), segmentEl = $('segment'), bufferBar = $('bufferBar');
   let options = { modes: [], pretrained_voices: [], saved_voices: [], is_cosyvoice3: false };
   let player = null;
+  const BUFFER_START_SECONDS = 2.5;
+  const BUFFER_MAX_SECONDS = 10;
+  const BUFFER_RECOVERY_SECONDS = 30;
+  const BUFFER_SHRINK_SECONDS = 10;
+  const SAMPLING_FIELDS = [
+    ['top_p', topPEl], ['top_k', topKEl], ['win_size', winSizeEl], ['tau_r', tauREl],
+  ];
+  const SETTING_LIMITS = [
+    [targetTokensEl, 'target_tokens'], [boundaryOverlapEl, 'boundary_overlap_ms'],
+    [topPEl, 'top_p'], [topKEl, 'top_k'], [winSizeEl, 'win_size'], [tauREl, 'tau_r'],
+  ];
 
   function setStatus(message, isError) {
     statusEl.textContent = message;
     statusEl.classList.toggle('error', Boolean(isError));
+  }
+
+  function applyLimits() {
+    const limits = options.limits || {};
+    for (const [element, key] of SETTING_LIMITS) {
+      const limit = limits[key];
+      if (!limit) continue;
+      element.min = limit.min;
+      element.max = limit.max;
+      element.step = limit.step;
+    }
+    const seedRange = options.seed_range;
+    if (seedRange) {
+      seedEl.min = seedRange.min;
+      seedEl.max = seedRange.max;
+    }
+  }
+
+  function renderModelInfo() {
+    const model = options.model || {};
+    const accelerators = [];
+    if (model.tensorrt) accelerators.push('TensorRT');
+    if (model.vllm) accelerators.push('vLLM');
+    const precision = model.precision || 'unknown';
+    modelInfoEl.textContent = `Precision: ${precision}. Accelerators: ${accelerators.length ? accelerators.join(', ') : 'none'}. Read-only; change these in server startup settings.`;
+  }
+
+  function applySettingsDefaults() {
+    const defaults = options.defaults || {};
+    seedEl.value = '';
+    flowStepsEl.value = 'auto';
+    if (defaults.target_tokens != null) targetTokensEl.value = defaults.target_tokens;
+    if (defaults.boundary_overlap_ms != null) boundaryOverlapEl.value = defaults.boundary_overlap_ms;
+    const samplingDefaults = defaults.sampling || {};
+    let availableCount = 0;
+    for (const [name, element] of SAMPLING_FIELDS) {
+      const available = options.sampling_supported !== false && Object.prototype.hasOwnProperty.call(samplingDefaults, name);
+      element.parentElement.classList.toggle('hidden', !available);
+      element.disabled = !available;
+      if (available) {
+        element.value = samplingDefaults[name];
+        availableCount += 1;
+      }
+    }
+    samplingDisabledEl.classList.toggle('hidden', availableCount > 0);
+    sessionInfoEl.textContent = '';
+    applyLimits();
+    renderModelInfo();
   }
 
   function updateVisibility() {
@@ -133,6 +287,7 @@
       const preferred = options.modes.find((mode) => mode.value === 'zero_shot');
       if (preferred) modeEl.value = preferred.value;
       updateVisibility();
+      applySettingsDefaults();
     } catch (error) {
       setStatus(error.message, true);
     }
@@ -209,9 +364,15 @@
     }
     if (state.started && state.nextTime <= now && state.sources.size === 0) {
       state.started = false;
-      state.target = Math.min(2.0, state.target * 1.5);
+      state.target = Math.min(BUFFER_MAX_SECONDS, Math.max(BUFFER_START_SECONDS, state.target * 1.75));
+      state.nextShrinkAt = now + BUFFER_RECOVERY_SECONDS;
+      sendJson({ type: 'underrun' });
       setStatus('Buffering…');
       if (state.serverDone && state.queue.length === 0) { finishIfDone(); return; }
+    }
+    if (state.started && state.nextShrinkAt && now >= state.nextShrinkAt && state.target > BUFFER_START_SECONDS) {
+      state.target = Math.max(BUFFER_START_SECONDS, state.target - 0.5);
+      state.nextShrinkAt = now + BUFFER_SHRINK_SECONDS;
     }
     if (!state.started) {
       const queued = state.queue.reduce((total, frame) => total + frame.samples.length, 0) / state.sampleRate;
@@ -255,12 +416,22 @@
     if (message.type === 'started') {
       player.sampleRate = message.sample_rate || player.sampleRate;
       player.segmentsTotal = message.segments || 0;
+      const settings = message.settings;
+      if (settings) {
+        const sampling = settings.sampling || {};
+        const samplingParts = ['top_p', 'top_k', 'win_size', 'tau_r']
+          .filter((key) => sampling[key] != null)
+          .map((key) => `${key}=${sampling[key]}`);
+        const samplingText = samplingParts.length ? `; sampling ${samplingParts.join(', ')}` : '';
+        sessionInfoEl.textContent = `This session: seed ${settings.seed}; segment ${settings.target_tokens} tokens; overlap ${settings.boundary_overlap_ms} ms${samplingText}.`;
+      }
       setStatus('Synthesizing…');
     } else if (message.type === 'segment') {
       if (message.state === 'start') {
         player.segmentIndex = message.index;
         segmentEl.textContent = message.text;
-        setStatus(player.segmentsTotal ? `Synthesizing segment ${message.index + 1} of ${player.segmentsTotal}.` : 'Synthesizing…');
+        const steps = message.flow_steps ? ` Flow steps: ${message.flow_steps}.` : '';
+        setStatus(player.segmentsTotal ? `Synthesizing segment ${message.index + 1} of ${player.segmentsTotal}.${steps}` : `Synthesizing…${steps}`);
       }
     } else if (message.type === 'done') {
       player.serverDone = true;
@@ -291,6 +462,17 @@
     const form = new FormData();
     form.append('tts_text', text);
     form.append('mode', mode);
+    const appendValue = (key, element) => {
+      const value = element.value.trim();
+      if (value !== '') form.append(key, value);
+    };
+    appendValue('seed', seedEl);
+    if (flowStepsEl.value !== 'auto') form.append('flow_steps', flowStepsEl.value);
+    appendValue('target_tokens', targetTokensEl);
+    appendValue('boundary_overlap_ms', boundaryOverlapEl);
+    for (const [name, element] of SAMPLING_FIELDS) {
+      if (!element.disabled) appendValue(name, element);
+    }
     const trainedVoice = mode === 'sft' || mode === 'instruct';
     const savedVoice = mode === 'zero_shot' || mode === 'cross_lingual';
     form.append('spk_id', trainedVoice ? voiceEl.value : (savedVoice ? savedEl.value : ''));
@@ -317,8 +499,8 @@
     }
     player = {
       ws: null, context, sampleRate: 24000, queue: [], queuedSamples: 0, sources: new Set(),
-      started: false, paused: false, stopping: false, nextTime: 0, target: 0.45,
-      segmentIndex: -1, segmentsTotal: 0, serverDone: false, timer: null, abort: null,
+      started: false, paused: false, stopping: false, nextTime: 0, target: BUFFER_START_SECONDS,
+      nextShrinkAt: 0, segmentIndex: -1, segmentsTotal: 0, serverDone: false, timer: null, abort: null,
     };
     const state = player;
     state.abort = new AbortController();
@@ -354,7 +536,7 @@
       state.timer = window.setInterval(() => {
         if (player !== state) return;
         const seconds = bufferedSeconds();
-        bufferBar.style.width = `${Math.min(100, (seconds / 4) * 100)}%`;
+        bufferBar.style.width = `${Math.min(100, (seconds / Math.max(4, player.target * 2)) * 100)}%`;
         pump();
       }, 100);
     } catch (error) {
@@ -366,6 +548,7 @@
   }
 
   generateBtn.addEventListener('click', startGeneration);
+  resetSettingsBtn.addEventListener('click', applySettingsDefaults);
   pauseBtn.addEventListener('click', async () => {
     if (!player) return;
     if (player.paused) {

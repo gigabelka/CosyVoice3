@@ -88,16 +88,27 @@ class CosyVoice:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def _model_tts(self, model_input, stream=False, speed=1.0, release_cache=True):
+    def _model_tts(self, model_input, stream=False, speed=1.0, release_cache=True, n_timesteps=None,
+                   sampling_options=None):
         # The LLM thread, CUDA stream and caches are shared by the whole model, so one
         # generation must finish before another one starts on the same instance.
+        if (n_timesteps is not None or sampling_options) and not isinstance(self, CosyVoice3):
+            raise ValueError('Flow and sampling overrides are only supported by CosyVoice3')
+        if sampling_options and hasattr(self.model.llm, 'vllm'):
+            raise ValueError('Sampling overrides are not supported with vLLM')
+        flow_options = {} if n_timesteps is None else {'n_timesteps': n_timesteps}
+        if sampling_options:
+            flow_options['sampling_options'] = dict(sampling_options)
         with self.inference_lock:
-            for model_output in self.model.tts(**model_input, stream=stream, speed=speed, release_cache=release_cache):
+            for model_output in self.model.tts(**model_input, stream=stream, speed=speed, release_cache=release_cache,
+                                               **flow_options):
                 yield model_output
 
-    def inference_prepared(self, model_input, stream=False, speed=1.0, release_cache=True):
+    def inference_prepared(self, model_input, stream=False, speed=1.0, release_cache=True, n_timesteps=None,
+                           sampling_options=None):
         """Synthesize one already prepared model input without another text split."""
-        for model_output in self._model_tts(model_input, stream=stream, speed=speed, release_cache=release_cache):
+        for model_output in self._model_tts(model_input, stream=stream, speed=speed, release_cache=release_cache,
+                                            n_timesteps=n_timesteps, sampling_options=sampling_options):
             yield model_output
 
     def release_cuda_cache(self):
@@ -238,6 +249,9 @@ class CosyVoice3(CosyVoice2):
         if torch.cuda.is_available() is False and (load_trt is True or fp16 is True):
             load_trt, fp16 = False, False
             logging.warning('no cuda device, set load_trt/fp16 to False')
+        self.fp16 = fp16
+        self.load_trt = bool(load_trt)
+        self.load_vllm = bool(load_vllm)
         self.model = CosyVoice3Model(configs['llm'], configs['flow'], configs['hift'], fp16)
         self.model.load('{}/llm.pt'.format(model_dir),
                         '{}/flow.pt'.format(model_dir),

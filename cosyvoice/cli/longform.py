@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from time import perf_counter
 from uuid import uuid4
 
@@ -15,13 +16,151 @@ from cosyvoice.utils.common import set_all_random_seed
 
 V3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
 DEFAULT_TARGET_TOKENS = 120
-DEFAULT_LEAD_SECONDS = 45.0
+MIN_TARGET_TOKENS = 32
+MAX_TARGET_TOKENS = 240
+DEFAULT_LEAD_SECONDS = 90.0
 MAX_LEAD_SECONDS = 120.0
-BOUNDARY_OVERLAP_SECONDS = 0.01
+DEFAULT_BOUNDARY_OVERLAP_MS = 10.0
+MIN_BOUNDARY_OVERLAP_MS = 0.0
+MAX_BOUNDARY_OVERLAP_MS = 50.0
+FULL_QUALITY_FLOW_STEPS = 10
+FAST_FLOW_STEPS = 6
+MIN_FLOW_STEPS = 1
+MAX_FLOW_STEPS = 10
+MIN_SEED = 0
+MAX_SEED = 2 ** 31 - 1
+FAST_MODE_STABLE_SECONDS = 30.0
+SAMPLING_LIMITS = {
+    'top_p': (0.05, 1.0),
+    'top_k': (1, 100),
+    'win_size': (1, 50),
+    'tau_r': (0.0, 1.0),
+}
 
 
 class LongformError(ValueError):
     """The request cannot be synthesized as a long-form session."""
+
+
+def normalize_flow_steps(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+        try:
+            value = int(value)
+        except ValueError as error:
+            raise LongformError('Flow steps must be a whole number from 1 to 10.') from error
+    if isinstance(value, bool) or not isinstance(value, int) or not MIN_FLOW_STEPS <= value <= MAX_FLOW_STEPS:
+        raise LongformError('Flow steps must be a whole number from 1 to 10.')
+    return value
+
+
+def _parse_int_in_range(value, label, minimum, maximum, *, default=None):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    if isinstance(value, bool) or isinstance(value, float):
+        raise LongformError(f'{label} must be a whole number from {minimum} to {maximum}.')
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise LongformError(f'{label} must be a whole number from {minimum} to {maximum}.') from error
+    if str(parsed) != str(value).strip():
+        raise LongformError(f'{label} must be a whole number from {minimum} to {maximum}.')
+    if not minimum <= parsed <= maximum:
+        raise LongformError(f'{label} must be a whole number from {minimum} to {maximum}.')
+    return parsed
+
+
+def _parse_float_in_range(value, label, minimum, maximum, *, default=None):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    if isinstance(value, bool):
+        raise LongformError(f'{label} must be a number from {minimum} to {maximum}.')
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as error:
+        raise LongformError(f'{label} must be a number from {minimum} to {maximum}.') from error
+    if parsed != parsed or parsed in (float('inf'), float('-inf')) or not minimum <= parsed <= maximum:
+        raise LongformError(f'{label} must be a number from {minimum} to {maximum}.')
+    return parsed
+
+
+@dataclass(frozen=True)
+class SamplingSettings:
+    top_p: float | None = None
+    top_k: int | None = None
+    win_size: int | None = None
+    tau_r: float | None = None
+
+    def overrides(self):
+        return {name: value for name, value in (
+            ('top_p', self.top_p), ('top_k', self.top_k),
+            ('win_size', self.win_size), ('tau_r', self.tau_r),
+        ) if value is not None}
+
+
+@dataclass(frozen=True)
+class LongformSettings:
+    seed: int | None = None
+    flow_steps: int | None = None
+    target_tokens: int = DEFAULT_TARGET_TOKENS
+    boundary_overlap_ms: float = DEFAULT_BOUNDARY_OVERLAP_MS
+    sampling: SamplingSettings = field(default_factory=SamplingSettings)
+
+    @property
+    def boundary_overlap_seconds(self):
+        return self.boundary_overlap_ms / 1000.0
+
+
+def parse_longform_settings(*, seed=None, flow_steps=None, target_tokens=None, boundary_overlap_ms=None,
+                            top_p=None, top_k=None, win_size=None, tau_r=None):
+    parsed_seed = _parse_int_in_range(seed, 'Seed', MIN_SEED, MAX_SEED)
+    if parsed_seed is None:
+        parsed_seed = secrets.randbelow(MAX_SEED + 1)
+    return LongformSettings(
+        seed=parsed_seed,
+        flow_steps=normalize_flow_steps(flow_steps),
+        target_tokens=_parse_int_in_range(target_tokens, 'Segment size', MIN_TARGET_TOKENS, MAX_TARGET_TOKENS,
+                                          default=DEFAULT_TARGET_TOKENS),
+        boundary_overlap_ms=_parse_float_in_range(boundary_overlap_ms, 'Boundary overlap',
+                                                  MIN_BOUNDARY_OVERLAP_MS, MAX_BOUNDARY_OVERLAP_MS,
+                                                  default=DEFAULT_BOUNDARY_OVERLAP_MS),
+        sampling=SamplingSettings(
+            top_p=_parse_float_in_range(top_p, 'Top-p', *SAMPLING_LIMITS['top_p']),
+            top_k=_parse_int_in_range(top_k, 'Top-k', *SAMPLING_LIMITS['top_k']),
+            win_size=_parse_int_in_range(win_size, 'Repeat window', *SAMPLING_LIMITS['win_size']),
+            tau_r=_parse_float_in_range(tau_r, 'Repeat threshold', *SAMPLING_LIMITS['tau_r']),
+        ),
+    )
+
+
+def _model_llm(model):
+    return getattr(getattr(model, 'model', None), 'llm', None)
+
+
+def sampling_overrides_supported(model):
+    from cosyvoice.cli.cosyvoice import CosyVoice3
+
+    llm = _model_llm(model)
+    return (isinstance(model, CosyVoice3) and llm is not None and callable(getattr(llm, 'sampling', None))
+            and not hasattr(llm, 'vllm'))
+
+
+def sampling_defaults(model):
+    llm = _model_llm(model)
+    keywords = getattr(getattr(llm, 'sampling', None), 'keywords', None) or {}
+    return {name: keywords[name] for name in SAMPLING_LIMITS if name in keywords}
 
 
 @dataclass(frozen=True)
@@ -109,8 +248,9 @@ def _validate_reference(prompt_wav):
 class LongformRequest:
     """Everything needed to synthesize planned segments with one cached voice profile."""
 
-    def __init__(self, model, mode, segments, voice_id, temporary_profile, instruction, seed):
+    def __init__(self, model, mode, segments, voice_id, temporary_profile, instruction, seed, supports_flow_steps=False):
         self.model = model
+        self.supports_flow_steps = supports_flow_steps
         self.mode = mode
         self.segments = [PlannedSegment(index, text) for index, text in enumerate(segments)]
         self.voice_id = voice_id
@@ -133,14 +273,19 @@ class LongformRequest:
             return frontend.frontend_instruct(text, self.voice_id, self.instruction)
         raise LongformError('Unsupported synthesis mode.')
 
-    def synthesize(self, segment):
+    def synthesize(self, segment, n_timesteps=None, sampling_options=None):
         model_input = self._model_input(segment.text)
-        for output in self.model.inference_prepared(model_input, stream=True, release_cache=False):
+        options = {}
+        if n_timesteps is not None and self.supports_flow_steps:
+            options['n_timesteps'] = n_timesteps
+        if sampling_options:
+            options['sampling_options'] = dict(sampling_options)
+        for output in self.model.inference_prepared(model_input, stream=True, release_cache=False, **options):
             yield output['tts_speech']
 
 
 def prepare_longform_request(model, *, mode, tts_text, spk_id='', prompt_text='', prompt_wav=None,
-                             instruct_text='', seed=None):
+                             instruct_text='', seed=None, target_tokens=DEFAULT_TARGET_TOKENS):
     """Validate a request, split its text and prepare the voice profile once."""
     from cosyvoice.cli.cosyvoice import CosyVoice3
 
@@ -219,12 +364,13 @@ def prepare_longform_request(model, *, mode, tts_text, spk_id='', prompt_text=''
         except Exception as error:
             raise LongformError('Could not prepare the synthesis text.') from error
         phrases = [phrase for phrase in phrases if isinstance(phrase, str) and phrase.strip()]
-        segments = plan_segments(phrases, lambda text: _count_tokens(model.frontend, text))
+        segments = plan_segments(phrases, lambda text: _count_tokens(model.frontend, text), target_tokens=target_tokens)
         if not segments:
             raise LongformError('The text contains nothing to pronounce.')
         if mode == 'cross_lingual' and is_v3:
             segments = [_zero_shot_prompt(segment, True) for segment in segments]
-        return LongformRequest(model, mode, segments, voice_id, temporary_profile, instruction, seed)
+        return LongformRequest(model, mode, segments, voice_id, temporary_profile, instruction, seed,
+                               supports_flow_steps=is_v3)
     except Exception:
         if temporary_profile:
             with model.inference_lock:
@@ -235,14 +381,18 @@ def prepare_longform_request(model, *, mode, tts_text, spk_id='', prompt_text=''
 class LongformSession:
     """A worker synthesizes ahead while consumers read ordered events."""
 
-    def __init__(self, request, *, lead_seconds=DEFAULT_LEAD_SECONDS, unlimited_credit=False):
+    def __init__(self, request, *, lead_seconds=DEFAULT_LEAD_SECONDS, unlimited_credit=False, settings=None):
         self.request = request
+        self.settings = settings or LongformSettings(seed=request.seed)
+        self.fixed_flow_steps = normalize_flow_steps(self.settings.flow_steps)
         self.sample_rate = request.sample_rate
         self.lead_seconds = max(1.0, min(float(lead_seconds), MAX_LEAD_SECONDS))
         self.condition = threading.Condition()
         self.events = deque()
         self.credit = None if unlimited_credit else self.lead_seconds
         self.paused = False
+        self.fast_mode = False
+        self.fast_played_seconds = 0.0
         self.cancelled = False
         self.started = False
         self.terminal = False
@@ -250,7 +400,7 @@ class LongformSession:
         self._cleanup_lock = threading.Lock()
         self._released = False
         self._thread = None
-        self._boundary_overlap = max(1, int(round(self.sample_rate * BOUNDARY_OVERLAP_SECONDS)))
+        self._boundary_overlap = max(0, int(round(self.sample_rate * self.settings.boundary_overlap_seconds)))
         self.finished_at = None
 
     def start(self):
@@ -279,7 +429,28 @@ class LongformSession:
         with self.condition:
             if self.credit is not None and not self.cancelled:
                 self.credit = min(self.credit + seconds, MAX_LEAD_SECONDS * 2)
+                if self.fast_mode:
+                    self.fast_played_seconds += seconds
                 self.condition.notify_all()
+
+    def report_underrun(self):
+        if self.fixed_flow_steps is not None or not self.request.supports_flow_steps:
+            return
+        with self.condition:
+            self.fast_mode = True
+            self.fast_played_seconds = 0.0
+
+    def _flow_steps_for_next_segment(self):
+        if not self.request.supports_flow_steps:
+            return False, FULL_QUALITY_FLOW_STEPS
+        if self.fixed_flow_steps is not None:
+            steps = self.fixed_flow_steps
+        else:
+            with self.condition:
+                if self.fast_mode and self.fast_played_seconds >= FAST_MODE_STABLE_SECONDS:
+                    self.fast_mode = False
+                steps = FAST_FLOW_STEPS if self.fast_mode else FULL_QUALITY_FLOW_STEPS
+        return steps < FULL_QUALITY_FLOW_STEPS, steps
 
     def set_paused(self, paused):
         with self.condition:
@@ -332,19 +503,30 @@ class LongformSession:
         mixed = previous[:overlap] * np.cos(ramp) + current[:overlap] * np.sin(ramp)
         return np.concatenate([mixed, previous[overlap:], current[overlap:]])
 
-    def _emit_segment(self, segment, final_segment):
+    def _emit_segment(self, segment, final_segment, n_timesteps, sampling_options):
         first_chunk = True
-        for tensor in self.request.synthesize(segment):
-            if self.cancelled:
+        started_at = perf_counter()
+        first_audio_at = None
+        first_audio_delay = None
+        synced_audio_seconds = 0.0
+        for tensor in self.request.synthesize(segment, n_timesteps=n_timesteps, sampling_options=sampling_options):
+            if not self._wait_for_turn():
                 continue
             samples = tensor.detach().float().cpu().numpy().reshape(-1)
             if samples.size == 0:
                 continue
+            if first_audio_at is None:
+                first_audio_at = perf_counter()
+                first_audio_delay = first_audio_at - started_at
+            synced_audio_seconds += samples.size / self.sample_rate
             if first_chunk and self._carry is not None:
                 samples = self._crossfade(self._carry, samples)
                 self._carry = None
             first_chunk = False
             overlap = self._boundary_overlap
+            if overlap == 0:
+                self._emit_audio(samples)
+                continue
             if self._carry is not None:
                 samples = np.concatenate([self._carry, samples])
             if samples.size > overlap:
@@ -355,19 +537,27 @@ class LongformSession:
         if final_segment and not self.cancelled and self._carry is not None:
             self._emit_audio(self._carry)
             self._carry = None
+        if first_audio_at is not None:
+            logging.info('Long-form segment %d: flow_steps=%d, first_audio=%.2fs, after_first=%.2fs, audio=%.2fs',
+                         segment.index, n_timesteps, first_audio_delay, perf_counter() - first_audio_at,
+                         synced_audio_seconds)
 
     def _run(self):
         try:
             if self.request.seed is not None:
                 set_all_random_seed(self.request.seed)
             self._emit_json({'type': 'started', 'sample_rate': self.sample_rate,
-                             'segments': len(self.request.segments)})
+                             'segments': len(self.request.segments), 'settings': asdict(self.settings)})
+            sampling_options = self.settings.sampling.overrides()
             total = len(self.request.segments)
             for position, segment in enumerate(self.request.segments):
                 if not self._wait_for_turn():
                     break
-                self._emit_json({'type': 'segment', 'state': 'start', 'index': segment.index, 'text': segment.text})
-                self._emit_segment(segment, final_segment=position == total - 1)
+                fast, n_timesteps = self._flow_steps_for_next_segment()
+                self._emit_json({'type': 'segment', 'state': 'start', 'index': segment.index, 'text': segment.text,
+                                 'fast': fast, 'flow_steps': n_timesteps})
+                self._emit_segment(segment, final_segment=position == total - 1, n_timesteps=n_timesteps,
+                                   sampling_options=sampling_options)
                 if self.cancelled:
                     break
                 self._emit_json({'type': 'segment', 'state': 'end', 'index': segment.index})
