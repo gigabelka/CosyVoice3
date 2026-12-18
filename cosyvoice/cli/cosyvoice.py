@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import tempfile
 import time
 from typing import Generator
 from tqdm import tqdm
@@ -75,7 +76,15 @@ class CosyVoice:
         return True
 
     def save_spkinfo(self):
-        torch.save(self.frontend.spk2info, '{}/spk2info.pt'.format(self.model_dir))
+        target = os.path.join(self.model_dir, 'spk2info.pt')
+        fd, temporary = tempfile.mkstemp(prefix='spk2info-', suffix='.tmp', dir=self.model_dir)
+        os.close(fd)
+        try:
+            torch.save(self.frontend.spk2info, temporary)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def inference_sft(self, tts_text, spk_id, stream=False, speed=1.0, text_frontend=True):
         for i in tqdm(self.frontend.text_normalize(tts_text, split=True, text_frontend=text_frontend)):

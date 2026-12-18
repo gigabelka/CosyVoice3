@@ -38,7 +38,8 @@ inference_mode_list = [
 reference_step = '1. Upload or record up to 30 seconds of reference audio. If you do both, the uploaded file takes priority.'
 instruct_dict = {
     'sft': '1. Select a pretrained voice.\n2. Click Generate audio.',
-    'zero_shot': reference_step + '\n2. Enter the reference transcript.\n3. Click Generate audio.',
+    'zero_shot': 'Select a saved voice and click Generate audio, or choose Use reference audio.\n' + reference_step
+                 + '\n2. Enter the reference transcript.\n3. Click Generate audio, or enter a name and click Save voice.',
     'cross_lingual': reference_step + '\n2. Click Generate audio.',
     'instruct': '1. Select a pretrained voice.\n2. Enter a speech instruction.\n3. Click Generate audio.',
 }
@@ -71,10 +72,63 @@ def change_instruction(mode_checkbox_group):
     return instruct_dict[mode_checkbox_group]
 
 
+def prepare_zero_shot_prompt(prompt_text):
+    if isinstance(cosyvoice, CosyVoice3) and '<|endofprompt|>' not in prompt_text:
+        return cosyvoice3_prompt_prefix + prompt_text
+    return prompt_text
+
+
+def is_saved_voice(info):
+    return 'prompt_speech_feat' in info and 'prompt_text' in info and 'llm_prompt_speech_token' in info
+
+
+def saved_voice_choices():
+    voices = [voice for voice, info in cosyvoice.frontend.spk2info.items() if is_saved_voice(info)]
+    return [('Use reference audio', '')] + [(voice, voice) for voice in voices]
+
+
+def refresh_saved_voices():
+    return gr.update(choices=saved_voice_choices(), value='')
+
+
+def save_voice(voice_name, prompt_text, prompt_wav_upload, prompt_wav_record):
+    voice_name = voice_name.strip()
+    prompt_text = prompt_text.strip()
+    voices = cosyvoice.frontend.spk2info
+    if not voice_name:
+        raise gr.Error('Enter a name for the voice.')
+    if voice_name in voices:
+        raise gr.Error('That voice name already exists. Choose a different name.')
+    if not prompt_text:
+        raise gr.Error('Enter the transcript of the reference audio.')
+    prompt_wav = prompt_wav_upload if prompt_wav_upload is not None else prompt_wav_record
+    if prompt_wav is None:
+        raise gr.Error('Upload or record reference audio.')
+    try:
+        audio_info = torchaudio.info(prompt_wav)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise gr.Error('Could not read the reference audio.') from exc
+    if audio_info.sample_rate < prompt_sr:
+        raise gr.Error('The reference audio must have a sample rate of at least {} Hz.'.format(prompt_sr))
+    if not 0 < audio_info.num_frames <= 30 * audio_info.sample_rate:
+        raise gr.Error('The reference audio must be longer than zero and at most 30 seconds.')
+
+    try:
+        normalized_prompt = cosyvoice.frontend.text_normalize(prepare_zero_shot_prompt(prompt_text), split=False)
+        cosyvoice.add_zero_shot_spk(normalized_prompt, prompt_wav, voice_name)
+        cosyvoice.save_spkinfo()
+    except Exception as exc:
+        voices.pop(voice_name, None)
+        logging.exception('Failed to save voice profile')
+        raise gr.Error('Could not save the voice. Check the reference audio and write access to the model folder.') from exc
+    gr.Info('Voice saved.')
+    return gr.update(choices=saved_voice_choices(), value=voice_name)
+
+
 def generate_audio(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload, prompt_wav_record, instruct_text,
-                   seed, stream, speed):
+                   seed, stream, speed, saved_voice=''):
     chunks = generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload,
-                                   prompt_wav_record, instruct_text, seed, stream and streaming_available, speed)
+                                   prompt_wav_record, instruct_text, seed, stream and streaming_available, speed, saved_voice)
     if streaming_available:
         yield from chunks
     else:
@@ -84,8 +138,13 @@ def generate_audio(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, pro
 
 
 def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload, prompt_wav_record,
-                          instruct_text, seed, stream, speed):
+                          instruct_text, seed, stream, speed, saved_voice=''):
     is_v3 = isinstance(cosyvoice, CosyVoice3)
+    use_saved_voice = mode_checkbox_group == 'zero_shot' and bool(saved_voice)
+    if use_saved_voice and not is_saved_voice(cosyvoice.frontend.spk2info.get(saved_voice, {})):
+        gr.Warning('The selected saved voice is not available. Select another voice or use reference audio.')
+        yield (cosyvoice.sample_rate, default_data)
+        return
     if prompt_wav_upload is not None:
         prompt_wav = prompt_wav_upload
     elif prompt_wav_record is not None:
@@ -110,7 +169,8 @@ def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_te
             return
         gr.Info('Use a different language for the synthesis text than for the reference audio.')
     # if in zero_shot cross_lingual, please make sure that prompt_text and prompt_wav meets requirements
-    requires_reference = mode_checkbox_group in ('zero_shot', 'cross_lingual') or (is_v3 and mode_checkbox_group == 'instruct')
+    requires_reference = (mode_checkbox_group == 'zero_shot' and not use_saved_voice) or mode_checkbox_group == 'cross_lingual' \
+        or (is_v3 and mode_checkbox_group == 'instruct')
     if requires_reference:
         if prompt_wav is None:
             gr.Warning('Upload or record reference audio.')
@@ -129,9 +189,8 @@ def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_te
             gr.Warning('No pretrained voices are available.')
             yield (cosyvoice.sample_rate, default_data)
             return
-    # zero_shot mode only use prompt_wav prompt text
     if mode_checkbox_group == 'zero_shot':
-        if prompt_text == '':
+        if not use_saved_voice and not prompt_text.strip():
             gr.Warning('Enter the transcript of the reference audio.')
             yield (cosyvoice.sample_rate, default_data)
             return
@@ -146,9 +205,11 @@ def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_te
     elif mode_checkbox_group == 'zero_shot':
         logging.info('get zero_shot inference request')
         set_all_random_seed(seed)
-        if is_v3 and '<|endofprompt|>' not in prompt_text:
-            prompt_text = cosyvoice3_prompt_prefix + prompt_text
-        for i in cosyvoice.inference_zero_shot(tts_text, prompt_text, prompt_wav, stream=stream, speed=speed):
+        if use_saved_voice:
+            prompt_text, prompt_wav = '', ''
+        else:
+            prompt_text = prepare_zero_shot_prompt(prompt_text)
+        for i in cosyvoice.inference_zero_shot(tts_text, prompt_text, prompt_wav, zero_shot_spk_id=saved_voice or '', stream=stream, speed=speed):
             yield (cosyvoice.sample_rate, i['tts_speech'].numpy().flatten())
     elif mode_checkbox_group == 'cross_lingual':
         logging.info('get cross_lingual inference request')
@@ -213,6 +274,10 @@ def main():
             prompt_wav_record = gr.Audio(sources='microphone', type='filepath', label='Record reference audio')
         prompt_text = gr.Textbox(label="Reference transcript", lines=1,
                                  placeholder="Enter the exact words spoken in the reference audio. Automatic transcription is not available.", value='')
+        with gr.Row(visible=default_mode == 'zero_shot') as saved_voice_controls:
+            saved_voice = gr.Dropdown(choices=saved_voice_choices(), value='', label='Saved voice')
+            voice_name = gr.Textbox(label='Voice name', placeholder='Name for a new saved voice')
+            save_voice_button = gr.Button('Save voice')
         instruct_text = gr.Textbox(label="Speech instruction", lines=1, placeholder="Describe how the speech should sound.", value='')
 
         generate_button = gr.Button("Generate audio")
@@ -222,9 +287,13 @@ def main():
         seed_button.click(generate_seed, inputs=[], outputs=seed)
         generate_button.click(generate_audio,
                               inputs=[tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload, prompt_wav_record, instruct_text,
-                                      seed, stream, speed],
+                                      seed, stream, speed, saved_voice],
                               outputs=[audio_output])
-        mode_checkbox_group.change(fn=change_instruction, inputs=[mode_checkbox_group], outputs=[instruction_text])
+        demo.load(refresh_saved_voices, outputs=[saved_voice], queue=False, api_name=False)
+        save_voice_button.click(save_voice, inputs=[voice_name, prompt_text, prompt_wav_upload, prompt_wav_record],
+                                outputs=[saved_voice], concurrency_limit=1)
+        mode_checkbox_group.change(fn=lambda mode: (change_instruction(mode), gr.update(visible=(mode == 'zero_shot'))),
+                                   inputs=[mode_checkbox_group], outputs=[instruction_text, saved_voice_controls])
     demo.queue(max_size=4, default_concurrency_limit=2)
     use_english_gradio_locale()
     demo.launch(server_name=args.host, server_port=args.port, share=False)
@@ -243,7 +312,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     cosyvoice = AutoModel(model_dir=args.model_dir)
 
-    sft_spk = cosyvoice.list_available_spks()
+    sft_spk = [voice for voice, info in cosyvoice.frontend.spk2info.items() if 'embedding' in info]
     if len(sft_spk) == 0:
         sft_spk = ['']
     prompt_sr = 16000
