@@ -83,6 +83,8 @@
 
 ## Install
 
+For the Windows CUDA 12.8 WebUI setup, use the [Windows installation guide](WINDOWS-RU.md#установка-с-нуля) instead of the Conda instructions below.
+
 ### Clone and install
 
 - Clone the repo
@@ -99,7 +101,9 @@
     ``` sh
     conda create -n cosyvoice -y python=3.10
     conda activate cosyvoice
-    pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.aliyun.com
+    # pip 25.3+ supports build constraints for the older Whisper source release.
+    python -m pip install --upgrade "pip>=25.3"
+    python -m pip install --build-constraint constraints-source.txt -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host=mirrors.aliyun.com
 
     # If you encounter sox compatibility issues
     # ubuntu

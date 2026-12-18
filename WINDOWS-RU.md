@@ -2,6 +2,23 @@
 
 Запустите **start-cosyvoice.cmd** двойным щелчком или командой `.\start-cosyvoice.cmd` из PowerShell. Дождитесь загрузки модели и откройте <http://127.0.0.1:50000>. Чтобы остановить сервер, нажмите Ctrl+C в его окне.
 
+## Установка с нуля
+
+Для этой конфигурации нужны Windows x64, актуальный драйвер NVIDIA с поддержкой CUDA 12.8 и [uv](https://docs.astral.sh/uv/getting-started/installation/). Отдельно ставить CUDA Toolkit для PyTorch не нужно. Если `pyworld` собирается из исходников, установите Visual Studio Build Tools с компонентами «Разработка классических приложений на C++», MSVC и Windows SDK.
+
+В PowerShell из корня проекта:
+
+```powershell
+uv python install 3.10
+uv venv --python 3.10 .venv
+uv pip install --python .\.venv\Scripts\python.exe --build-constraints constraints-source.txt -r requirements-windows.txt
+uv pip check --python .\.venv\Scripts\python.exe
+```
+
+Если `.venv` с Python 3.10 уже есть, пропустите первые две команды. Активировать окружение не нужно. Манифест скачивает CUDA-колёса PyTorch и torchaudio для Python 3.10 x64 напрямую; ONNX Runtime остаётся на CPU. Ограничение для сборки нужно старой версии Whisper и не меняет версию `setuptools` в рабочем окружении.
+
+Веса скачиваются отдельно: положите файлы **Fun-CosyVoice3-0.5B-2512** в `pretrained_models/Fun-CosyVoice3-0.5B` по [инструкции загрузки моделей](README.md#model-download). Этот набор зависимостей предназначен для локального запуска; vLLM, TensorRT и обучение с DeepSpeed используют отдельную настройку.
+
 ## Синтез русской речи
 
 1. В первом поле (`输入合成文本`) введите текст по-русски. Числа лучше писать словами: общий нормализатор может озвучить цифры по-английски.

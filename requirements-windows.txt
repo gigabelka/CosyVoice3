@@ -1,5 +1,6 @@
 conformer==0.3.2
 diffusers==0.29.0
+einops>=0.8,<1
 fastapi==0.115.6
 fastapi-cli==0.0.4
 gdown==5.1.0
@@ -18,21 +19,31 @@ numpy==1.26.4
 omegaconf==2.3.0
 onnx==1.16.0
 onnxruntime==1.18.0; sys_platform == 'darwin' or sys_platform == 'win32'
+openai-whisper==20231117
+packaging>=23
+pandas>=1.5,<3
 protobuf==4.25
 pyarrow==18.1.0
 pydantic==2.7.0
 pyworld==0.3.4
+PyYAML>=6,<7
+regex
+requests>=2.32.4,<3
 rich==13.7.1
+scipy>=1.8,<2
 soundfile==0.12.1
 tensorboard==2.14.0
+tiktoken
+tqdm>=4.64,<5
 transformers==4.51.3
 x-transformers==2.11.24
 uvicorn==0.30.0
 wetext==0.0.4
+wget==3.2
 
 # Gradio 5.4 uses APIs removed in huggingface_hub 1.x.
 huggingface_hub==0.34.4
 
-# CUDA 12.8 builds for Blackwell GPUs.
-torch==2.7.1+cu128
-torchaudio==2.7.1+cu128
+# CUDA 12.8 wheels for CPython 3.10 on Windows x64.
+torch @ https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-cp310-cp310-win_amd64.whl
+torchaudio @ https://download.pytorch.org/whl/cu128/torchaudio-2.7.1%2Bcu128-cp310-cp310-win_amd64.whl

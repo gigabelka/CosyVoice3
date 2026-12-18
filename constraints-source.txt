@@ -1,0 +1,2 @@
+# openai-whisper 20231117 imports pkg_resources from setuptools during its build.
+setuptools==80.9.0
