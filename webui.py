@@ -16,6 +16,8 @@ import sys
 import argparse
 import shutil
 import gradio as gr
+from gradio.routes import templates
+from jinja2 import FunctionLoader
 import numpy as np
 import torch
 import torchaudio
@@ -27,13 +29,30 @@ from cosyvoice.cli.cosyvoice import AutoModel, CosyVoice3
 from cosyvoice.utils.file_utils import logging
 from cosyvoice.utils.common import set_all_random_seed
 
-inference_mode_list = ['预训练音色', '3s极速复刻', '跨语种复刻', '自然语言控制']
-instruct_dict = {'预训练音色': '1. 选择预训练音色\n2. 点击生成音频按钮',
-                 '3s极速复刻': '1. 选择prompt音频文件，或录入prompt音频，注意不超过30s，若同时提供，优先选择prompt音频文件\n2. 输入prompt文本\n3. 点击生成音频按钮',
-                 '跨语种复刻': '1. 选择prompt音频文件，或录入prompt音频，注意不超过30s，若同时提供，优先选择prompt音频文件\n2. 点击生成音频按钮',
-                 '自然语言控制': '1. 选择预训练音色\n2. 输入instruct文本\n3. 点击生成音频按钮'}
-stream_mode_list = [('否', False), ('是', True)]
-max_val = 0.8
+inference_mode_list = [
+    ('Pretrained voice', 'sft'),
+    ('Zero-shot voice cloning', 'zero_shot'),
+    ('Cross-language voice cloning', 'cross_lingual'),
+    ('Natural-language control', 'instruct'),
+]
+reference_step = '1. Upload or record up to 30 seconds of reference audio. If you do both, the uploaded file takes priority.'
+instruct_dict = {
+    'sft': '1. Select a pretrained voice.\n2. Click Generate audio.',
+    'zero_shot': reference_step + '\n2. Enter the reference transcript.\n3. Click Generate audio.',
+    'cross_lingual': reference_step + '\n2. Click Generate audio.',
+    'instruct': '1. Select a pretrained voice.\n2. Enter a speech instruction.\n3. Click Generate audio.',
+}
+cosyvoice3_instructions = reference_step + '\n2. Enter a speech instruction.\n3. Click Generate audio.'
+stream_mode_list = [('No', False), ('Yes', True)]
+pretrained_voice_labels = {
+    '中文女': 'Chinese (female)',
+    '中文男': 'Chinese (male)',
+    '英文女': 'English (female)',
+    '英文男': 'English (male)',
+    '日语男': 'Japanese (male)',
+    '粤语女': 'Cantonese (female)',
+    '韩语女': 'Korean (female)',
+}
 streaming_available = shutil.which("ffmpeg") is not None
 cosyvoice3_prompt_prefix = "You are a helpful assistant.<|endofprompt|>"
 
@@ -47,6 +66,8 @@ def generate_seed():
 
 
 def change_instruction(mode_checkbox_group):
+    if mode_checkbox_group == 'instruct' and isinstance(cosyvoice, CosyVoice3):
+        return cosyvoice3_instructions
     return instruct_dict[mode_checkbox_group]
 
 
@@ -72,63 +93,64 @@ def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_te
     else:
         prompt_wav = None
     # CosyVoice3 instruction control uses a reference audio clip rather than an SFT voice.
-    if mode_checkbox_group in ['自然语言控制']:
+    if mode_checkbox_group == 'instruct':
         if instruct_text == '':
-            gr.Warning('您正在使用自然语言控制模式, 请输入instruct文本')
+            gr.Warning('Enter a speech instruction to use natural-language control.')
             yield (cosyvoice.sample_rate, default_data)
             return
         if not is_v3 and (prompt_wav is not None or prompt_text != ''):
-            gr.Info('您正在使用自然语言控制模式, prompt音频/prompt文本会被忽略')
+            gr.Info('Natural-language control ignores the reference audio and transcript for this model.')
     # if cross_lingual mode, please make sure that model is iic/CosyVoice-300M and tts_text prompt_text are different language
-    if mode_checkbox_group in ['跨语种复刻']:
+    if mode_checkbox_group == 'cross_lingual':
         if instruct_text != '':
-            gr.Info('您正在使用跨语种复刻模式, instruct文本会被忽略')
+            gr.Info('Cross-language voice cloning ignores the speech instruction.')
         if prompt_wav is None:
-            gr.Warning('您正在使用跨语种复刻模式, 请提供prompt音频')
+            gr.Warning('Provide reference audio to use cross-language voice cloning.')
             yield (cosyvoice.sample_rate, default_data)
             return
-        gr.Info('您正在使用跨语种复刻模式, 请确保合成文本和prompt文本为不同语言')
+        gr.Info('Use a different language for the synthesis text than for the reference audio.')
     # if in zero_shot cross_lingual, please make sure that prompt_text and prompt_wav meets requirements
-    requires_reference = mode_checkbox_group in ['3s极速复刻', '跨语种复刻'] or (is_v3 and mode_checkbox_group == '自然语言控制')
+    requires_reference = mode_checkbox_group in ('zero_shot', 'cross_lingual') or (is_v3 and mode_checkbox_group == 'instruct')
     if requires_reference:
         if prompt_wav is None:
-            gr.Warning('prompt音频为空，您是否忘记输入prompt音频？')
+            gr.Warning('Upload or record reference audio.')
             yield (cosyvoice.sample_rate, default_data)
             return
-        if torchaudio.info(prompt_wav).sample_rate < prompt_sr:
-            gr.Warning('prompt音频采样率{}低于{}'.format(torchaudio.info(prompt_wav).sample_rate, prompt_sr))
+        sample_rate = torchaudio.info(prompt_wav).sample_rate
+        if sample_rate < prompt_sr:
+            gr.Warning('The reference audio sample rate is {} Hz; at least {} Hz is required.'.format(sample_rate, prompt_sr))
             yield (cosyvoice.sample_rate, default_data)
             return
     # sft mode only use sft_dropdown
-    if mode_checkbox_group in ['预训练音色']:
+    if mode_checkbox_group == 'sft':
         if instruct_text != '' or prompt_wav is not None or prompt_text != '':
-            gr.Info('您正在使用预训练音色模式，prompt文本/prompt音频/instruct文本会被忽略！')
+            gr.Info('Pretrained voice mode ignores the reference audio, transcript, and speech instruction.')
         if sft_dropdown == '':
-            gr.Warning('没有可用的预训练音色！')
+            gr.Warning('No pretrained voices are available.')
             yield (cosyvoice.sample_rate, default_data)
             return
     # zero_shot mode only use prompt_wav prompt text
-    if mode_checkbox_group in ['3s极速复刻']:
+    if mode_checkbox_group == 'zero_shot':
         if prompt_text == '':
-            gr.Warning('prompt文本为空，您是否忘记输入prompt文本？')
+            gr.Warning('Enter the transcript of the reference audio.')
             yield (cosyvoice.sample_rate, default_data)
             return
         if instruct_text != '':
-            gr.Info('您正在使用3s极速复刻模式，预训练音色/instruct文本会被忽略！')
+            gr.Info('Zero-shot voice cloning ignores the selected pretrained voice and speech instruction.')
 
-    if mode_checkbox_group == '预训练音色':
+    if mode_checkbox_group == 'sft':
         logging.info('get sft inference request')
         set_all_random_seed(seed)
         for i in cosyvoice.inference_sft(tts_text, sft_dropdown, stream=stream, speed=speed):
             yield (cosyvoice.sample_rate, i['tts_speech'].numpy().flatten())
-    elif mode_checkbox_group == '3s极速复刻':
+    elif mode_checkbox_group == 'zero_shot':
         logging.info('get zero_shot inference request')
         set_all_random_seed(seed)
         if is_v3 and '<|endofprompt|>' not in prompt_text:
             prompt_text = cosyvoice3_prompt_prefix + prompt_text
         for i in cosyvoice.inference_zero_shot(tts_text, prompt_text, prompt_wav, stream=stream, speed=speed):
             yield (cosyvoice.sample_rate, i['tts_speech'].numpy().flatten())
-    elif mode_checkbox_group == '跨语种复刻':
+    elif mode_checkbox_group == 'cross_lingual':
         logging.info('get cross_lingual inference request')
         set_all_random_seed(seed)
         if is_v3 and '<|endofprompt|>' not in tts_text:
@@ -149,39 +171,53 @@ def generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_te
             yield (cosyvoice.sample_rate, i['tts_speech'].numpy().flatten())
 
 
+def use_english_gradio_locale():
+    # Gradio 5.4 reads navigator.language before it runs Blocks(head=...).
+    # Set it in the initial page without modifying the installed template.
+    loader = templates.env.loader
+
+    def load_template(name):
+        source, filename, uptodate = loader.get_source(templates.env, name)
+        if name == 'frontend/index.html':
+            script = '<script>Object.defineProperty(navigator, "language", {value: "en", configurable: true});</script>'
+            source = source.replace('<head>', '<head>\n' + script, 1)
+        return source, filename, uptodate
+
+    templates.env.loader = FunctionLoader(load_template)
+
+
 def main():
-    is_v3 = isinstance(cosyvoice, CosyVoice3)
     modes = inference_mode_list if sft_spk[0] else inference_mode_list[1:]
-    default_mode = modes[0]
-    if is_v3:
-        instruct_dict['自然语言控制'] = '1. Загрузите образец голоса (до 30 секунд)\n2. Введите инструкцию\n3. Нажмите 生成音频'
-    with gr.Blocks() as demo:
-        gr.Markdown("### 代码库 [CosyVoice](https://github.com/FunAudioLLM/CosyVoice) \
-                    预训练模型 [CosyVoice-300M](https://www.modelscope.cn/models/iic/CosyVoice-300M) \
+    default_mode = modes[0][1]
+    voices = [(pretrained_voice_labels.get(voice, voice), voice) for voice in sft_spk]
+    with gr.Blocks(title='CosyVoice') as demo:
+        gr.Markdown("### Source code: [CosyVoice](https://github.com/FunAudioLLM/CosyVoice) \
+                    | Pretrained models: [CosyVoice-300M](https://www.modelscope.cn/models/iic/CosyVoice-300M) \
                     [CosyVoice-300M-Instruct](https://www.modelscope.cn/models/iic/CosyVoice-300M-Instruct) \
                     [CosyVoice-300M-SFT](https://www.modelscope.cn/models/iic/CosyVoice-300M-SFT)")
-        gr.Markdown("#### 请输入需要合成的文本，选择推理模式，并按照提示步骤进行操作")
+        gr.Markdown("#### Enter the text you want to synthesize, select a mode, and follow the steps below.")
 
-        tts_text = gr.Textbox(label="输入合成文本", lines=1, value="我是通义实验室语音团队全新推出的生成式语音大模型，提供舒适自然的语音合成能力。")
+        tts_text = gr.Textbox(label="Text to synthesize", lines=1, value="Hello! This is an example of speech synthesized with CosyVoice.")
         with gr.Row():
-            mode_checkbox_group = gr.Radio(choices=modes, label='选择推理模式', value=default_mode)
-            instruction_text = gr.Text(label="操作步骤", value=instruct_dict[default_mode], scale=0.5)
-            sft_dropdown = gr.Dropdown(choices=sft_spk, label='选择预训练音色', value=sft_spk[0], scale=0.25, visible=bool(sft_spk[0]))
-            stream = gr.Radio(choices=stream_mode_list, label='是否流式推理', value=stream_mode_list[0][1], visible=streaming_available)
-            speed = gr.Number(value=1, label="速度调节(仅支持非流式推理)", minimum=0.5, maximum=2.0, step=0.1)
+            mode_checkbox_group = gr.Radio(choices=modes, label='Synthesis mode', value=default_mode)
+            instruction_text = gr.Text(label="Steps", value=change_instruction(default_mode), scale=0.5)
+            sft_dropdown = gr.Dropdown(choices=voices, label='Pretrained voice', value=sft_spk[0], scale=0.25, visible=bool(sft_spk[0]))
+            stream = gr.Radio(choices=stream_mode_list, label='Stream audio', value=stream_mode_list[0][1], visible=streaming_available)
+            speed = gr.Number(value=1, label="Speed (non-streaming only)", minimum=0.5, maximum=2.0, step=0.1)
             with gr.Column(scale=0.25):
-                seed_button = gr.Button(value="\U0001F3B2")
-                seed = gr.Number(value=0, label="随机推理种子")
+                seed_button = gr.Button(value="Randomize seed")
+                seed = gr.Number(value=0, label="Random seed")
 
         with gr.Row():
-            prompt_wav_upload = gr.Audio(sources='upload', type='filepath', label='选择prompt音频文件，注意采样率不低于16khz')
-            prompt_wav_record = gr.Audio(sources='microphone', type='filepath', label='录制prompt音频文件')
-        prompt_text = gr.Textbox(label="输入prompt文本", lines=1, placeholder="请输入prompt文本，需与prompt音频内容一致，暂时不支持自动识别...", value='')
-        instruct_text = gr.Textbox(label="输入instruct文本", lines=1, placeholder="请输入instruct文本.", value='')
+            prompt_wav_upload = gr.Audio(sources='upload', type='filepath', label='Upload reference audio (at least 16 kHz)')
+            prompt_wav_record = gr.Audio(sources='microphone', type='filepath', label='Record reference audio')
+        prompt_text = gr.Textbox(label="Reference transcript", lines=1,
+                                 placeholder="Enter the exact words spoken in the reference audio. Automatic transcription is not available.", value='')
+        instruct_text = gr.Textbox(label="Speech instruction", lines=1, placeholder="Describe how the speech should sound.", value='')
 
-        generate_button = gr.Button("生成音频")
+        generate_button = gr.Button("Generate audio")
 
-        audio_output = gr.Audio(label="合成音频", autoplay=True, streaming=streaming_available)
+        audio_output = gr.Audio(label="Generated audio", autoplay=True, streaming=streaming_available)
 
         seed_button.click(generate_seed, inputs=[], outputs=seed)
         generate_button.click(generate_audio,
@@ -190,6 +226,7 @@ def main():
                               outputs=[audio_output])
         mode_checkbox_group.change(fn=change_instruction, inputs=[mode_checkbox_group], outputs=[instruction_text])
     demo.queue(max_size=4, default_concurrency_limit=2)
+    use_english_gradio_locale()
     demo.launch(server_name=args.host, server_port=args.port, share=False)
 
 
