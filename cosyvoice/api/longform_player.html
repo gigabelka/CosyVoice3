@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CosyVoice — Long text</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 20px; background: #f5f6f8; color: #1d2430; }
+  main { max-width: 900px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 20px 24px; box-shadow: 0 2px 12px #0001; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  .hint { color: #5b6574; margin: 0 0 18px; font-size: .9rem; }
+  label { display: block; font-weight: 600; margin: 12px 0 4px; }
+  textarea, input[type=text], select { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #b9c1cc; border-radius: 6px; font: inherit; background: #fff; color: inherit; }
+  textarea { min-height: 180px; resize: vertical; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .hidden { display: none !important; }
+  .controls { display: flex; gap: 10px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
+  button { padding: 9px 18px; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; background: #2563eb; color: #fff; }
+  button.secondary { background: #e4e8ee; color: #1d2430; }
+  button:disabled { opacity: .5; cursor: default; }
+  .status { margin-top: 16px; padding: 12px; border-radius: 8px; background: #eef2f8; min-height: 1.3em; }
+  .status.error { background: #fde8e8; color: #8b1d1d; }
+  .segment { margin-top: 8px; color: #4a5565; font-size: .9rem; overflow-wrap: anywhere; }
+  .meter { height: 8px; border-radius: 4px; background: #dce2ea; margin-top: 10px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: #2563eb; transition: width .1s linear; }
+  @media (max-width: 650px) { .row { grid-template-columns: 1fr; } body { padding: 8px; } main { padding: 16px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Long text with continuous playback</h1>
+  <p class="hint">The server synthesizes ahead in small pieces. The player keeps a buffer and starts the next piece on the audio clock, without inserting pauses between pieces.</p>
+
+  <label for="text">Text to synthesize</label>
+  <textarea id="text" placeholder="Paste a long text here."></textarea>
+
+  <div class="row">
+    <div>
+      <label for="mode">Synthesis mode</label>
+      <select id="mode"></select>
+    </div>
+    <div id="voiceRow" class="hidden">
+      <label for="voice">Voice</label>
+      <select id="voice"></select>
+    </div>
+    <div id="savedRow" class="hidden">
+      <label for="savedVoice">Saved voice</label>
+      <select id="savedVoice"><option value="">Use reference audio</option></select>
+    </div>
+  </div>
+
+  <div id="referenceRow" class="hidden">
+    <label for="reference">Reference audio (at least 16 kHz, up to 30 seconds)</label>
+    <input id="reference" type="file" accept="audio/*">
+    <div id="transcriptRow">
+      <label for="promptText">Reference transcript</label>
+      <input id="promptText" type="text" placeholder="Exact words spoken in the reference audio.">
+    </div>
+  </div>
+
+  <div id="instructionRow" class="hidden">
+    <label for="instructText">Speech instruction</label>
+    <input id="instructText" type="text" placeholder="How the speech should sound.">
+  </div>
+
+  <div class="controls">
+    <button id="generate">Generate</button>
+    <button id="pause" class="secondary" disabled>Pause</button>
+    <button id="stop" class="secondary" disabled>Stop</button>
+  </div>
+
+  <div id="status" class="status">Ready.</div>
+  <div id="segment" class="segment"></div>
+  <div class="meter" title="Buffered audio"><div id="bufferBar"></div></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const textEl = $('text'), modeEl = $('mode'), voiceRow = $('voiceRow'), voiceEl = $('voice');
+  const savedRow = $('savedRow'), savedEl = $('savedVoice'), referenceRow = $('referenceRow');
+  const referenceEl = $('reference'), transcriptRow = $('transcriptRow'), promptEl = $('promptText');
+  const instructionRow = $('instructionRow'), instructEl = $('instructText');
+  const generateBtn = $('generate'), pauseBtn = $('pause'), stopBtn = $('stop');
+  const statusEl = $('status'), segmentEl = $('segment'), bufferBar = $('bufferBar');
+  let options = { modes: [], pretrained_voices: [], saved_voices: [], is_cosyvoice3: false };
+  let player = null;
+
+  function setStatus(message, isError) {
+    statusEl.textContent = message;
+    statusEl.classList.toggle('error', Boolean(isError));
+  }
+
+  function updateVisibility() {
+    const mode = modeEl.value;
+    const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
+    voiceRow.classList.toggle('hidden', !(mode === 'sft' || mode === 'instruct'));
+    savedRow.classList.toggle('hidden', mode !== 'zero_shot');
+    const needsReference = mode === 'cross_lingual' || mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved);
+    referenceRow.classList.toggle('hidden', !needsReference);
+    transcriptRow.classList.toggle('hidden', !(mode === 'zero_shot' && !zeroSaved));
+    instructionRow.classList.toggle('hidden', !(mode === 'instruct' || mode === 'instruct2'));
+  }
+
+  async function loadOptions() {
+    try {
+      const response = await fetch('/longform/options');
+      if (!response.ok) throw new Error('Could not load modes.');
+      options = await response.json();
+      modeEl.innerHTML = '';
+      for (const mode of options.modes) {
+        const option = document.createElement('option');
+        option.value = mode.value;
+        option.textContent = mode.label;
+        modeEl.appendChild(option);
+      }
+      voiceEl.innerHTML = '';
+      for (const voice of options.pretrained_voices) {
+        const option = document.createElement('option');
+        option.value = voice;
+        option.textContent = voice;
+        voiceEl.appendChild(option);
+      }
+      for (const voice of options.saved_voices) {
+        const option = document.createElement('option');
+        option.value = voice;
+        option.textContent = voice;
+        savedEl.appendChild(option);
+      }
+      const preferred = options.modes.find((mode) => mode.value === 'zero_shot');
+      if (preferred) modeEl.value = preferred.value;
+      updateVisibility();
+    } catch (error) {
+      setStatus(error.message, true);
+    }
+  }
+
+  function decodePcm(data) {
+    const usable = data.byteLength - (data.byteLength % 2);
+    const source = new Int16Array(data, 0, usable / 2);
+    const samples = new Float32Array(source.length);
+    for (let i = 0; i < source.length; i += 1) samples[i] = source[i] / 32768;
+    return samples;
+  }
+
+  function sendJson(message) {
+    if (player && player.ws && player.ws.readyState === WebSocket.OPEN) {
+      player.ws.send(JSON.stringify(message));
+    }
+  }
+
+  function bufferedSeconds() {
+    if (!player) return 0;
+    return (player.queuedSamples + Math.max(0, player.nextTime - player.context.currentTime) * player.sampleRate) / player.sampleRate;
+  }
+
+  function cleanupPlayer(closeContext) {
+    if (!player) return;
+    player.stopping = true;
+    const current = player;
+    player = null;
+    if (current.timer) window.clearInterval(current.timer);
+    if (current.abort) current.abort.abort();
+    if (current.ws && current.ws.readyState <= WebSocket.OPEN) {
+      try { current.ws.send(JSON.stringify({ type: 'cancel' })); } catch (error) { /* ignore */ }
+      try { current.ws.close(); } catch (error) { /* ignore */ }
+    }
+    for (const source of current.sources) {
+      try { source.onended = null; source.stop(); } catch (error) { /* ignore */ }
+    }
+    current.sources.clear();
+    if (closeContext && current.context) current.context.close().catch(() => {});
+    generateBtn.disabled = false;
+    pauseBtn.disabled = true;
+    pauseBtn.textContent = 'Pause';
+    stopBtn.disabled = true;
+    bufferBar.style.width = '0%';
+  }
+
+  function finishIfDone() {
+    if (!player || !player.serverDone) return;
+    if (player.queue.length === 0 && player.sources.size === 0) {
+      setStatus('Finished.');
+      segmentEl.textContent = '';
+      pauseBtn.disabled = true;
+      stopBtn.disabled = true;
+      const context = player.context;
+      player.stopping = true;
+      const current = player;
+      player = null;
+      window.clearInterval(current.timer);
+      if (context) context.close().catch(() => {});
+      generateBtn.disabled = false;
+      bufferBar.style.width = '0%';
+    }
+  }
+
+  function pump() {
+    if (!player || player.paused || player.stopping) return;
+    const state = player;
+    const context = state.context;
+    const now = context.currentTime;
+    if (state.serverDone && state.queue.length === 0 && state.sources.size === 0) {
+      finishIfDone();
+      return;
+    }
+    if (state.started && state.nextTime <= now && state.sources.size === 0) {
+      state.started = false;
+      state.target = Math.min(2.0, state.target * 1.5);
+      setStatus('Buffering…');
+      if (state.serverDone && state.queue.length === 0) { finishIfDone(); return; }
+    }
+    if (!state.started) {
+      const queued = state.queue.reduce((total, frame) => total + frame.samples.length, 0) / state.sampleRate;
+      if (queued < state.target && !state.serverDone) return;
+      state.started = true;
+      state.nextTime = now + 0.05;
+      setStatus(state.segmentsTotal ? `Playing segment ${state.segmentIndex + 1} of ${state.segmentsTotal}.` : 'Playing.');
+    }
+    while (state.queue.length) {
+      const frame = state.queue.shift();
+      state.queuedSamples -= frame.samples.length;
+      const buffer = context.createBuffer(1, frame.samples.length, state.sampleRate);
+      buffer.copyToChannel(frame.samples, 0);
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      const startAt = Math.max(state.nextTime, context.currentTime + 0.005);
+      source.start(startAt);
+      state.nextTime = startAt + buffer.duration;
+      state.sources.add(source);
+      source.onended = () => {
+        if (!player || player !== state || state.stopping) return;
+        state.sources.delete(source);
+        sendJson({ type: 'credit', seconds: buffer.duration });
+        finishIfDone();
+      };
+    }
+  }
+
+  function enqueueAudio(data) {
+    if (!player || player.stopping) return;
+    const samples = decodePcm(data);
+    if (!samples.length) return;
+    player.queue.push({ samples });
+    player.queuedSamples += samples.length;
+    pump();
+  }
+
+  function onServerEvent(message) {
+    if (!player) return;
+    if (message.type === 'started') {
+      player.sampleRate = message.sample_rate || player.sampleRate;
+      player.segmentsTotal = message.segments || 0;
+      setStatus('Synthesizing…');
+    } else if (message.type === 'segment') {
+      if (message.state === 'start') {
+        player.segmentIndex = message.index;
+        segmentEl.textContent = message.text;
+        setStatus(player.segmentsTotal ? `Synthesizing segment ${message.index + 1} of ${player.segmentsTotal}.` : 'Synthesizing…');
+      }
+    } else if (message.type === 'done') {
+      player.serverDone = true;
+      setStatus('Server finished, playing buffered audio…');
+      finishIfDone();
+      pump();
+    } else if (message.type === 'cancelled') {
+      setStatus('Cancelled.');
+    } else if (message.type === 'error') {
+      cleanupPlayer(true);
+      setStatus(message.message || 'Speech synthesis failed.', true);
+    }
+  }
+
+  async function startGeneration() {
+    if (player) return;
+    const text = textEl.value.trim();
+    if (!text) { setStatus('Enter text to synthesize.', true); return; }
+    const mode = modeEl.value;
+    const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
+    const needsReference = mode === 'cross_lingual' || mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved);
+    if (needsReference && !referenceEl.files[0]) { setStatus('Choose reference audio.', true); return; }
+    if (mode === 'zero_shot' && !zeroSaved && !promptEl.value.trim()) { setStatus('Enter the reference transcript.', true); return; }
+    if ((mode === 'instruct' || mode === 'instruct2') && !instructEl.value.trim()) { setStatus('Enter a speech instruction.', true); return; }
+
+    const form = new FormData();
+    form.append('tts_text', text);
+    form.append('mode', mode);
+    form.append('spk_id', mode === 'sft' || mode === 'instruct' ? voiceEl.value : (mode === 'zero_shot' ? savedEl.value : ''));
+    if (mode === 'zero_shot' && !zeroSaved) form.append('prompt_text', promptEl.value.trim());
+    if (mode === 'instruct' || mode === 'instruct2') form.append('instruct_text', instructEl.value.trim());
+    if (needsReference) form.append('prompt_wav', referenceEl.files[0]);
+
+    generateBtn.disabled = true;
+    pauseBtn.disabled = true;
+    stopBtn.disabled = false;
+    setStatus('Preparing session…');
+    segmentEl.textContent = '';
+    bufferBar.style.width = '0%';
+    let context;
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      context = new AudioContextClass();
+      context.resume().catch(() => {});
+    } catch (error) {
+      generateBtn.disabled = false;
+      stopBtn.disabled = true;
+      setStatus('Web Audio is not available in this browser.', true);
+      return;
+    }
+    player = {
+      ws: null, context, sampleRate: 24000, queue: [], queuedSamples: 0, sources: new Set(),
+      started: false, paused: false, stopping: false, nextTime: 0, target: 0.45,
+      segmentIndex: -1, segmentsTotal: 0, serverDone: false, timer: null, abort: null,
+    };
+    const state = player;
+    state.abort = new AbortController();
+    try {
+      const response = await fetch('/longform/sessions', { method: 'POST', body: form, signal: state.abort.signal });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not create a session.');
+      if (player !== state) return;
+      state.sampleRate = data.sample_rate || state.sampleRate;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${window.location.host}/ws/longform/${encodeURIComponent(data.session_id)}`);
+      socket.binaryType = 'arraybuffer';
+      state.ws = socket;
+      socket.onopen = () => { pauseBtn.disabled = false; setStatus('Connected, waiting for audio…'); };
+      socket.onmessage = (event) => {
+        if (player !== state) return;
+        if (typeof event.data === 'string') {
+          try { onServerEvent(JSON.parse(event.data)); } catch (error) { console.error(error); }
+        } else {
+          enqueueAudio(event.data);
+        }
+      };
+      socket.onerror = () => {
+        if (player !== state || state.stopping || state.serverDone) return;
+        cleanupPlayer(true);
+        setStatus('Connection error.', true);
+      };
+      socket.onclose = () => {
+        if (player !== state || state.stopping || state.serverDone) return;
+        cleanupPlayer(true);
+        setStatus('Connection closed before synthesis finished.', true);
+      };
+      state.timer = window.setInterval(() => {
+        if (player !== state) return;
+        const seconds = bufferedSeconds();
+        bufferBar.style.width = `${Math.min(100, (seconds / 4) * 100)}%`;
+        pump();
+      }, 100);
+    } catch (error) {
+      if (player === state) {
+        cleanupPlayer(true);
+        setStatus(error.message || 'Could not start synthesis.', true);
+      }
+    }
+  }
+
+  generateBtn.addEventListener('click', startGeneration);
+  pauseBtn.addEventListener('click', async () => {
+    if (!player) return;
+    if (player.paused) {
+      player.paused = false;
+      await player.context.resume();
+      pauseBtn.textContent = 'Pause';
+      setStatus('Playing.');
+      pump();
+    } else {
+      player.paused = true;
+      await player.context.suspend();
+      pauseBtn.textContent = 'Resume';
+      setStatus('Paused.');
+    }
+  });
+  stopBtn.addEventListener('click', () => {
+    cleanupPlayer(true);
+    setStatus('Stopped.');
+    segmentEl.textContent = '';
+  });
+  window.addEventListener('beforeunload', () => cleanupPlayer(false));
+  modeEl.addEventListener('change', updateVisibility);
+  savedEl.addEventListener('change', updateVisibility);
+  loadOptions();
+})();
+</script>
+</body>
+</html>

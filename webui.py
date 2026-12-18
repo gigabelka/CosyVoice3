@@ -11,23 +11,35 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-import sys
 import argparse
+import os
+import random
 import shutil
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+from zipfile import ZipFile
+
 import gradio as gr
-from gradio.routes import templates
-from jinja2 import FunctionLoader
+import librosa
 import numpy as np
 import torch
 import torchaudio
-import random
-import librosa
+from gradio.routes import templates
+from jinja2 import FunctionLoader
+
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append('{}/third_party/Matcha-TTS'.format(ROOT_DIR))
 from cosyvoice.cli.cosyvoice import AutoModel, CosyVoice3
-from cosyvoice.utils.file_utils import logging
 from cosyvoice.utils.common import set_all_random_seed
+from cosyvoice.utils.file_utils import logging
+from cosyvoice.utils.srt import (
+    SrtSynthesisError,
+    parse_plain_text,
+    read_srt,
+    synthesize_cues,
+)
 
 inference_mode_list = [
     ('Pretrained voice', 'sft'),
@@ -42,6 +54,8 @@ instruct_dict = {
                  + '\n2. Enter the reference transcript.\n3. Click Generate audio, or enter a name and click Save voice.',
     'cross_lingual': reference_step + '\n2. Click Generate audio.',
     'instruct': '1. Select a pretrained voice.\n2. Enter a speech instruction.\n3. Click Generate audio.',
+    'srt': '1. Enter one cue per line, or upload a UTF-8 SRT file.\n2. Select a saved voice, or provide reference audio and its transcript.\n'
+           '3. Click Generate subtitle audio and download the ZIP.',
 }
 cosyvoice3_instructions = reference_step + '\n2. Enter a speech instruction.\n3. Click Generate audio.'
 stream_mode_list = [('No', False), ('Yes', True)]
@@ -56,6 +70,7 @@ pretrained_voice_labels = {
 }
 streaming_available = shutil.which("ffmpeg") is not None
 cosyvoice3_prompt_prefix = "You are a helpful assistant.<|endofprompt|>"
+srt_progress = gr.Progress()
 
 
 def generate_seed():
@@ -83,12 +98,28 @@ def is_saved_voice(info):
 
 
 def saved_voice_choices():
-    voices = [voice for voice, info in cosyvoice.frontend.spk2info.items() if is_saved_voice(info)]
+    voices = [voice for voice, info in cosyvoice.frontend.spk2info.items()
+              if is_saved_voice(info) and not voice.startswith(('srt-', 'longform-'))]
     return [('Use reference audio', '')] + [(voice, voice) for voice in voices]
 
 
 def refresh_saved_voices():
     return gr.update(choices=saved_voice_choices(), value='')
+
+
+def validate_reference_audio(prompt_wav_upload, prompt_wav_record):
+    prompt_wav = prompt_wav_upload if prompt_wav_upload is not None else prompt_wav_record
+    if prompt_wav is None:
+        raise gr.Error('Upload or record reference audio.')
+    try:
+        audio_info = torchaudio.info(prompt_wav)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise gr.Error('Could not read the reference audio.') from exc
+    if audio_info.sample_rate < prompt_sr:
+        raise gr.Error(f'The reference audio must have a sample rate of at least {prompt_sr} Hz.')
+    if not 0 < audio_info.num_frames <= 30 * audio_info.sample_rate:
+        raise gr.Error('The reference audio must be longer than zero and at most 30 seconds.')
+    return prompt_wav
 
 
 def save_voice(voice_name, prompt_text, prompt_wav_upload, prompt_wav_record):
@@ -101,17 +132,7 @@ def save_voice(voice_name, prompt_text, prompt_wav_upload, prompt_wav_record):
         raise gr.Error('That voice name already exists. Choose a different name.')
     if not prompt_text:
         raise gr.Error('Enter the transcript of the reference audio.')
-    prompt_wav = prompt_wav_upload if prompt_wav_upload is not None else prompt_wav_record
-    if prompt_wav is None:
-        raise gr.Error('Upload or record reference audio.')
-    try:
-        audio_info = torchaudio.info(prompt_wav)
-    except (RuntimeError, ValueError, OSError) as exc:
-        raise gr.Error('Could not read the reference audio.') from exc
-    if audio_info.sample_rate < prompt_sr:
-        raise gr.Error('The reference audio must have a sample rate of at least {} Hz.'.format(prompt_sr))
-    if not 0 < audio_info.num_frames <= 30 * audio_info.sample_rate:
-        raise gr.Error('The reference audio must be longer than zero and at most 30 seconds.')
+    prompt_wav = validate_reference_audio(prompt_wav_upload, prompt_wav_record)
 
     try:
         normalized_prompt = cosyvoice.frontend.text_normalize(prepare_zero_shot_prompt(prompt_text), split=False)
@@ -125,8 +146,71 @@ def save_voice(voice_name, prompt_text, prompt_wav_upload, prompt_wav_record):
     return gr.update(choices=saved_voice_choices(), value=voice_name)
 
 
+def generate_srt(srt_file, saved_voice, prompt_text, prompt_wav_upload, prompt_wav_record, seed, subtitle_text='', progress=srt_progress):
+    yield None  # Clear any previous download before processing this request.
+    if not isinstance(cosyvoice, CosyVoice3):
+        raise gr.Error('SRT synthesis requires CosyVoice3.')
+    subtitle_text = (subtitle_text or '').strip()
+    if srt_file and subtitle_text:
+        raise gr.Error('Use either the text field or an SRT file, not both.')
+    if not srt_file and not subtitle_text:
+        raise gr.Error('Enter text to synthesize or upload an SRT file.')
+    if subtitle_text:
+        cues = parse_plain_text(subtitle_text)
+    else:
+        try:
+            cues = read_srt(Path(srt_file))
+        except UnicodeError as exc:
+            raise gr.Error('Save the SRT file as UTF-8 and upload it again.') from exc
+        except OSError as exc:
+            raise gr.Error('Could not read the SRT file.') from exc
+        except ValueError as exc:
+            raise gr.Error(str(exc)) from exc
+
+    voices = cosyvoice.frontend.spk2info
+    temporary_voice = None
+    if saved_voice:
+        if not is_saved_voice(voices.get(saved_voice, {})):
+            raise gr.Error('The selected saved voice is not available. Select another voice or use reference audio.')
+    else:
+        prompt_text = prompt_text.strip()
+        if not prompt_text:
+            raise gr.Error('Enter the transcript of the reference audio.')
+        prompt_wav = validate_reference_audio(prompt_wav_upload, prompt_wav_record)
+        temporary_voice = f'srt-{uuid4().hex}'
+
+    with TemporaryDirectory(prefix='cosyvoice-srt-') as directory:
+        output_dir = Path(directory)
+        archive = output_dir / 'subtitle-audio.zip'
+        try:
+            set_all_random_seed(seed)
+            if temporary_voice:
+                progress(0, desc='Preparing reference voice')
+                cosyvoice.add_zero_shot_spk(prepare_zero_shot_prompt(prompt_text), prompt_wav, temporary_voice)
+            progress((0, len(cues)), desc='Synthesizing subtitles')
+            synthesize_cues(cosyvoice, cues, output_dir, saved_voice or temporary_voice,
+                            on_cue_done=lambda done: progress((done, len(cues)), desc='Synthesizing subtitles'))
+            with ZipFile(archive, 'w') as bundle:
+                for path in sorted(output_dir.iterdir()):
+                    if path != archive:
+                        bundle.write(path, path.name)
+        except SrtSynthesisError as exc:
+            logging.exception('Failed to synthesize subtitle cue')
+            raise gr.Error(str(exc)) from exc
+        except (AssertionError, RuntimeError, ValueError, OSError) as exc:
+            logging.exception('Failed to synthesize subtitles')
+            raise gr.Error('Could not synthesize subtitles. Check the reference audio and subtitle text.') from exc
+        finally:
+            if temporary_voice:
+                voices.pop(temporary_voice, None)
+        # Gradio copies the file to its download cache before advancing this generator.
+        yield str(archive)
+
+
 def generate_audio(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload, prompt_wav_record, instruct_text,
                    seed, stream, speed, saved_voice=''):
+    if mode_checkbox_group == 'srt':
+        raise gr.Error('Use Generate subtitle audio for SRT files.')
     chunks = generate_audio_chunks(tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload,
                                    prompt_wav_record, instruct_text, seed, stream and streaming_available, speed, saved_voice)
     if streaming_available:
@@ -247,11 +331,30 @@ def use_english_gradio_locale():
     templates.env.loader = FunctionLoader(load_template)
 
 
+def update_mode(mode):
+    is_srt = mode == 'srt'
+    return (
+        change_instruction(mode),
+        gr.update(visible=mode in ('zero_shot', 'srt')),
+        gr.update(visible=not is_srt),  # Synthesis text
+        gr.update(visible=not is_srt and bool(sft_spk[0])),
+        gr.update(visible=not is_srt and streaming_available),
+        gr.update(visible=not is_srt),  # Speed
+        gr.update(visible=not is_srt),  # Speech instruction
+        gr.update(visible=not is_srt),  # Generate audio button
+        gr.update(visible=not is_srt),  # Audio output
+        gr.update(visible=is_srt),      # SRT upload and download
+    )
+
+
 def main():
     modes = inference_mode_list if sft_spk[0] else inference_mode_list[1:]
+    if isinstance(cosyvoice, CosyVoice3):
+        modes = [*modes, ('SRT subtitles', 'srt')]
     default_mode = modes[0][1]
     voices = [(pretrained_voice_labels.get(voice, voice), voice) for voice in sft_spk]
-    with gr.Blocks(title='CosyVoice') as demo:
+    model_queue = {'concurrency_id': 'cosyvoice-model', 'concurrency_limit': 1}
+    with gr.Blocks(title='CosyVoice', delete_cache=(3600, 3600)) as demo:
         gr.Markdown("### Source code: [CosyVoice](https://github.com/FunAudioLLM/CosyVoice) \
                     | Pretrained models: [CosyVoice-300M](https://www.modelscope.cn/models/iic/CosyVoice-300M) \
                     [CosyVoice-300M-Instruct](https://www.modelscope.cn/models/iic/CosyVoice-300M-Instruct) \
@@ -284,19 +387,42 @@ def main():
 
         audio_output = gr.Audio(label="Generated audio", autoplay=True, streaming=streaming_available)
 
+        with gr.Accordion("Long text (continuous playback)", open=False):
+            gr.HTML('<p><a href="/longform" target="_blank">Open the long text player in a new tab</a></p>'
+                    '<iframe src="/longform" title="Long text player" '
+                    'style="width:100%;height:760px;border:1px solid #d1d5db;border-radius:8px;"></iframe>')
+
+        with gr.Column(visible=False) as srt_controls:
+            subtitle_text = gr.Textbox(label='Text to synthesize (one line per cue)', lines=5, value='',
+                                       placeholder='Enter plain text here, or upload an SRT file below.')
+            srt_file = gr.File(label='Upload SRT subtitles (UTF-8)', file_types=['.srt'], type='filepath')
+            generate_srt_button = gr.Button('Generate subtitle audio')
+            srt_output = gr.File(label='Download WAV files and manifest (ZIP)', interactive=False)
+
         seed_button.click(generate_seed, inputs=[], outputs=seed)
         generate_button.click(generate_audio,
                               inputs=[tts_text, mode_checkbox_group, sft_dropdown, prompt_text, prompt_wav_upload, prompt_wav_record, instruct_text,
                                       seed, stream, speed, saved_voice],
-                              outputs=[audio_output])
-        demo.load(refresh_saved_voices, outputs=[saved_voice], queue=False, api_name=False)
+                              outputs=[audio_output], **model_queue)
+        if isinstance(cosyvoice, CosyVoice3):
+            generate_srt_button.click(generate_srt,
+                                      inputs=[srt_file, saved_voice, prompt_text, prompt_wav_upload, prompt_wav_record, seed, subtitle_text],
+                                      outputs=srt_output, api_name='generate_srt', **model_queue)
+        demo.load(refresh_saved_voices, outputs=[saved_voice], api_name=False, **model_queue)
         save_voice_button.click(save_voice, inputs=[voice_name, prompt_text, prompt_wav_upload, prompt_wav_record],
-                                outputs=[saved_voice], concurrency_limit=1)
-        mode_checkbox_group.change(fn=lambda mode: (change_instruction(mode), gr.update(visible=(mode == 'zero_shot'))),
-                                   inputs=[mode_checkbox_group], outputs=[instruction_text, saved_voice_controls])
+                                outputs=[saved_voice], **model_queue)
+        mode_checkbox_group.change(update_mode, inputs=mode_checkbox_group,
+                                   outputs=[instruction_text, saved_voice_controls, tts_text, sft_dropdown, stream, speed, instruct_text,
+                                            generate_button, audio_output, srt_controls], queue=False, api_name=False)
     demo.queue(max_size=4, default_concurrency_limit=2)
     use_english_gradio_locale()
-    demo.launch(server_name=args.host, server_port=args.port, share=False)
+    from fastapi import FastAPI
+    from cosyvoice.api.longform import LongformManager, build_longform_router
+    import uvicorn
+    app = FastAPI()
+    app.include_router(build_longform_router(LongformManager(cosyvoice)))
+    app = gr.mount_gradio_app(app, demo, path='/', server_name=args.host, server_port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == '__main__':
