@@ -85,7 +85,7 @@ class LongformManager:
             'modes': modes,
             'pretrained_voices': pretrained,
             'saved_voices': [voice for voice, info in voices.items()
-                             if is_saved_voice(info) and not voice.startswith(('longform-', 'srt-'))],
+                             if is_saved_voice(info) and not voice.startswith('longform-')],
             'is_cosyvoice3': is_v3,
         }
 

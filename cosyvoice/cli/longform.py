@@ -189,13 +189,18 @@ def prepare_longform_request(model, *, mode, tts_text, spk_id='', prompt_text=''
                 voice_id = temporary_profile
             instruction = ''
         elif mode == 'cross_lingual':
-            if prompt_wav is None:
-                raise LongformError('Upload a reference audio clip for cross-language synthesis.')
-            _validate_reference(prompt_wav)
-            temporary_profile = f'longform-{uuid4().hex}'
-            with model.inference_lock:
-                model.add_zero_shot_spk('', prompt_wav, temporary_profile)
-            voice_id = temporary_profile
+            if spk_id:
+                if not is_saved_voice(voices.get(spk_id, {})):
+                    raise LongformError('The selected saved voice is not available.')
+                voice_id = spk_id
+            else:
+                if prompt_wav is None:
+                    raise LongformError('Upload a reference audio clip or select a saved voice for cross-language synthesis.')
+                _validate_reference(prompt_wav)
+                temporary_profile = f'longform-{uuid4().hex}'
+                with model.inference_lock:
+                    model.add_zero_shot_spk('', prompt_wav, temporary_profile)
+                voice_id = temporary_profile
             instruction = ''
         else:  # instruct2
             if prompt_wav is None:

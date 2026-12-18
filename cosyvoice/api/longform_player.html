@@ -95,9 +95,11 @@
   function updateVisibility() {
     const mode = modeEl.value;
     const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
+    const crossSaved = mode === 'cross_lingual' && savedEl.value !== '';
     voiceRow.classList.toggle('hidden', !(mode === 'sft' || mode === 'instruct'));
-    savedRow.classList.toggle('hidden', mode !== 'zero_shot');
-    const needsReference = mode === 'cross_lingual' || mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved);
+    savedRow.classList.toggle('hidden', !(mode === 'zero_shot' || mode === 'cross_lingual'));
+    const needsReference = mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved)
+      || (mode === 'cross_lingual' && !crossSaved);
     referenceRow.classList.toggle('hidden', !needsReference);
     transcriptRow.classList.toggle('hidden', !(mode === 'zero_shot' && !zeroSaved));
     instructionRow.classList.toggle('hidden', !(mode === 'instruct' || mode === 'instruct2'));
@@ -279,7 +281,9 @@
     if (!text) { setStatus('Enter text to synthesize.', true); return; }
     const mode = modeEl.value;
     const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
-    const needsReference = mode === 'cross_lingual' || mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved);
+    const crossSaved = mode === 'cross_lingual' && savedEl.value !== '';
+    const needsReference = mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved)
+      || (mode === 'cross_lingual' && !crossSaved);
     if (needsReference && !referenceEl.files[0]) { setStatus('Choose reference audio.', true); return; }
     if (mode === 'zero_shot' && !zeroSaved && !promptEl.value.trim()) { setStatus('Enter the reference transcript.', true); return; }
     if ((mode === 'instruct' || mode === 'instruct2') && !instructEl.value.trim()) { setStatus('Enter a speech instruction.', true); return; }
@@ -287,7 +291,9 @@
     const form = new FormData();
     form.append('tts_text', text);
     form.append('mode', mode);
-    form.append('spk_id', mode === 'sft' || mode === 'instruct' ? voiceEl.value : (mode === 'zero_shot' ? savedEl.value : ''));
+    const trainedVoice = mode === 'sft' || mode === 'instruct';
+    const savedVoice = mode === 'zero_shot' || mode === 'cross_lingual';
+    form.append('spk_id', trainedVoice ? voiceEl.value : (savedVoice ? savedEl.value : ''));
     if (mode === 'zero_shot' && !zeroSaved) form.append('prompt_text', promptEl.value.trim());
     if (mode === 'instruct' || mode === 'instruct2') form.append('instruct_text', instructEl.value.trim());
     if (needsReference) form.append('prompt_wav', referenceEl.files[0]);
