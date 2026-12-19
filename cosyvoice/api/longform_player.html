@@ -145,6 +145,17 @@
       </div>
       <div id="samplingDisabled" class="field-hint hidden">LLM sampling overrides are not available with the loaded model backend.</div>
 
+      <div class="settings-group">Playback</div>
+      <div>
+        <label for="startBuffer">Start buffer</label>
+        <select id="startBuffer">
+          <option value="auto" selected>Auto (adaptive)</option>
+          <option value="fast">Fast start</option>
+          <option value="smooth">Smooth start</option>
+        </select>
+        <div class="field-hint">Auto begins quickly and remembers to use a larger buffer if the audio ran dry early in a past session.</div>
+      </div>
+
       <div class="settings-group">Model (read-only)</div>
       <div id="modelInfo" class="readonly">Precision and accelerators are shown after loading options.</div>
       <div id="sessionInfo" class="readonly"></div>
@@ -172,7 +183,7 @@
   const seedEl = $('seed'), targetTokensEl = $('targetTokens'), boundaryOverlapEl = $('boundaryOverlapMs');
   const topPEl = $('topP'), topKEl = $('topK'), winSizeEl = $('winSize'), tauREl = $('tauR');
   const samplingDisabledEl = $('samplingDisabled'), modelInfoEl = $('modelInfo'), sessionInfoEl = $('sessionInfo');
-  const resetSettingsBtn = $('resetSettings');
+  const resetSettingsBtn = $('resetSettings'), startBufferEl = $('startBuffer');
   const voiceRow = $('voiceRow'), voiceEl = $('voice');
   const savedRow = $('savedRow'), savedEl = $('savedVoice'), referenceRow = $('referenceRow');
   const referenceEl = $('reference'), transcriptRow = $('transcriptRow'), promptEl = $('promptText');
@@ -181,10 +192,15 @@
   const statusEl = $('status'), segmentEl = $('segment'), bufferBar = $('bufferBar');
   let options = { modes: [], pretrained_voices: [], saved_voices: [], is_cosyvoice3: false };
   let player = null;
-  const BUFFER_START_SECONDS = 2.5;
+  const BUFFER_FAST_START_SECONDS = 2.5;
+  const BUFFER_SMOOTH_START_SECONDS = 5;
   const BUFFER_MAX_SECONDS = 10;
   const BUFFER_RECOVERY_SECONDS = 30;
   const BUFFER_SHRINK_SECONDS = 10;
+  const EARLY_UNDERRUN_SECONDS = 15;
+  const CLEAN_SESSIONS_TO_RELAX = 5;
+  const START_MODE_STORAGE_KEY = 'longform_start_buffer_mode';
+  const CLEAN_SESSIONS_STORAGE_KEY = 'longform_clean_sessions';
   const SAMPLING_FIELDS = [
     ['top_p', topPEl], ['top_k', topKEl], ['win_size', winSizeEl], ['tau_r', tauREl],
   ];
@@ -196,6 +212,52 @@
   function setStatus(message, isError) {
     statusEl.textContent = message;
     statusEl.classList.toggle('error', Boolean(isError));
+  }
+
+  function readStoredMode() {
+    try { return window.localStorage.getItem(START_MODE_STORAGE_KEY); } catch (error) { return null; }
+  }
+
+  function writeStoredMode(value) {
+    try { window.localStorage.setItem(START_MODE_STORAGE_KEY, value); } catch (error) { /* storage unavailable */ }
+  }
+
+  function readCleanSessions() {
+    try { return parseInt(window.localStorage.getItem(CLEAN_SESSIONS_STORAGE_KEY), 10) || 0; } catch (error) { return 0; }
+  }
+
+  function writeCleanSessions(count) {
+    try { window.localStorage.setItem(CLEAN_SESSIONS_STORAGE_KEY, String(count)); } catch (error) { /* storage unavailable */ }
+  }
+
+  function effectiveStartMode() {
+    const chosen = startBufferEl.value;
+    if (chosen === 'fast' || chosen === 'smooth') return chosen;
+    return readStoredMode() === 'smooth' ? 'smooth' : 'fast';
+  }
+
+  function startTargetSeconds() {
+    return effectiveStartMode() === 'smooth' ? BUFFER_SMOOTH_START_SECONDS : BUFFER_FAST_START_SECONDS;
+  }
+
+  function recordSessionOutcome(state) {
+    if (startBufferEl.value !== 'auto') return;
+    if (state.hadUnderrun) {
+      if (state.hadEarlyUnderrun && state.startMode === 'fast') {
+        writeStoredMode('smooth');
+      }
+      writeCleanSessions(0);
+      return;
+    }
+    if (readStoredMode() === 'smooth') {
+      const clean = readCleanSessions() + 1;
+      if (clean >= CLEAN_SESSIONS_TO_RELAX) {
+        writeStoredMode('fast');
+        writeCleanSessions(0);
+      } else {
+        writeCleanSessions(clean);
+      }
+    }
   }
 
   function applyLimits() {
@@ -225,6 +287,9 @@
 
   function applySettingsDefaults() {
     const defaults = options.defaults || {};
+    startBufferEl.value = 'auto';
+    writeStoredMode('fast');
+    writeCleanSessions(0);
     seedEl.value = defaults.seed != null ? defaults.seed : '';
     flowStepsEl.value = defaults.flow_steps != null ? String(defaults.flow_steps) : 'auto';
     if (defaults.target_tokens != null) targetTokensEl.value = defaults.target_tokens;
@@ -338,6 +403,7 @@
   function finishIfDone() {
     if (!player || !player.serverDone) return;
     if (player.queue.length === 0 && player.sources.size === 0) {
+      recordSessionOutcome(player);
       setStatus('Finished.');
       segmentEl.textContent = '';
       pauseBtn.disabled = true;
@@ -364,14 +430,27 @@
     }
     if (state.started && state.nextTime <= now && state.sources.size === 0) {
       state.started = false;
-      state.target = Math.min(BUFFER_MAX_SECONDS, Math.max(BUFFER_START_SECONDS, state.target * 1.75));
+      state.hadUnderrun = true;
+      if (state.playedAt != null && now - state.playedAt <= EARLY_UNDERRUN_SECONDS) state.hadEarlyUnderrun = true;
+      const repeated = state.lastUnderrunAt != null && now - state.lastUnderrunAt <= EARLY_UNDERRUN_SECONDS;
+      if (repeated) {
+        state.target = Math.min(BUFFER_MAX_SECONDS, state.target * 1.75);
+      }
+      state.lastUnderrunAt = now;
       state.nextShrinkAt = now + BUFFER_RECOVERY_SECONDS;
       sendJson({ type: 'underrun' });
-      setStatus('Buffering…');
+      if (state.hadEarlyUnderrun && startBufferEl.value === 'auto' && state.startMode === 'fast'
+          && readStoredMode() !== 'smooth') {
+        writeStoredMode('smooth');
+        writeCleanSessions(0);
+        setStatus('Buffer ran low at the start; later sessions will begin with a larger buffer. Buffering…');
+      } else {
+        setStatus('Buffering…');
+      }
       if (state.serverDone && state.queue.length === 0) { finishIfDone(); return; }
     }
-    if (state.started && state.nextShrinkAt && now >= state.nextShrinkAt && state.target > BUFFER_START_SECONDS) {
-      state.target = Math.max(BUFFER_START_SECONDS, state.target - 0.5);
+    if (state.started && state.nextShrinkAt && now >= state.nextShrinkAt && state.target > BUFFER_FAST_START_SECONDS) {
+      state.target = Math.max(BUFFER_FAST_START_SECONDS, state.target - 0.5);
       state.nextShrinkAt = now + BUFFER_SHRINK_SECONDS;
     }
     if (!state.started) {
@@ -379,6 +458,7 @@
       if (queued < state.target && !state.serverDone) return;
       state.started = true;
       state.nextTime = now + 0.05;
+      if (state.playedAt == null) state.playedAt = now;
       setStatus(state.segmentsTotal ? `Playing segment ${state.segmentIndex + 1} of ${state.segmentsTotal}.` : 'Playing.');
     }
     while (state.queue.length) {
@@ -499,8 +579,10 @@
     }
     player = {
       ws: null, context, sampleRate: 24000, queue: [], queuedSamples: 0, sources: new Set(),
-      started: false, paused: false, stopping: false, nextTime: 0, target: BUFFER_START_SECONDS,
+      started: false, paused: false, stopping: false, nextTime: 0, target: startTargetSeconds(),
       nextShrinkAt: 0, segmentIndex: -1, segmentsTotal: 0, serverDone: false, timer: null, abort: null,
+      playedAt: null, lastUnderrunAt: null, hadUnderrun: false, hadEarlyUnderrun: false,
+      startMode: effectiveStartMode(),
     };
     const state = player;
     state.abort = new AbortController();

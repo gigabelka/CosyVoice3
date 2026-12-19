@@ -137,7 +137,8 @@ def init_weights(m, mean=0.0, std=0.01):
 # Repetition Aware Sampling in VALL-E 2
 def ras_sampling(weighted_scores, decoded_tokens, sampling, top_p=0.8, top_k=25, win_size=10, tau_r=0.1):
     top_ids = nucleus_sampling(weighted_scores, top_p=top_p, top_k=top_k)
-    rep_num = (torch.tensor(decoded_tokens[-win_size:]).to(weighted_scores.device) == top_ids).sum().item()
+    # count repeats on the CPU list instead of building a CUDA tensor (avoids a sync per token)
+    rep_num = decoded_tokens[-win_size:].count(top_ids)
     if rep_num >= win_size * tau_r:
         weighted_scores[top_ids] = -float('inf')
         top_ids = random_sampling(weighted_scores, decoded_tokens, sampling)
@@ -145,19 +146,25 @@ def ras_sampling(weighted_scores, decoded_tokens, sampling, top_p=0.8, top_k=25,
 
 
 def nucleus_sampling(weighted_scores, top_p=0.8, top_k=25):
-    prob, indices = [], []
-    cum_prob = 0.0
+    # mirror the original loop but keep everything after one small D2H copy on the CPU:
+    # the old version synced with the GPU on every loop iteration via `if cum_prob < top_p`.
+    dtype = weighted_scores.dtype
     sorted_value, sorted_idx = weighted_scores.softmax(dim=0).sort(descending=True, stable=True)
-    for i in range(len(sorted_idx)):
+    values = sorted_value[:top_k].cpu().tolist()
+    ids = sorted_idx[:top_k].cpu().tolist()
+    accumulator = np.float32(0.0) if dtype == torch.float32 else np.float16(0.0)
+    step = np.float32 if dtype == torch.float32 else np.float16
+    prob, indices = [], []
+    for value, index in zip(values, ids):
         # sampling both top-p and numbers.
-        if cum_prob < top_p and len(prob) < top_k:
-            cum_prob += sorted_value[i]
-            prob.append(sorted_value[i])
-            indices.append(sorted_idx[i])
+        if float(accumulator) < top_p:
+            accumulator = accumulator + step(value)
+            prob.append(value)
+            indices.append(index)
         else:
             break
-    prob = torch.tensor(prob).to(weighted_scores)
-    indices = torch.tensor(indices, dtype=torch.long).to(weighted_scores.device)
+    prob = torch.tensor(prob, dtype=dtype, device=weighted_scores.device)
+    indices = torch.tensor(indices, dtype=torch.long, device=weighted_scores.device)
     top_ids = indices[prob.multinomial(1, replacement=True)].item()
     return top_ids
 

@@ -14,6 +14,7 @@
 # limitations under the License.
 import os
 from typing import Generator
+import logging
 import torch
 import numpy as np
 import threading
@@ -467,3 +468,21 @@ class CosyVoice3Model(CosyVoice2Model):
             tts_speech = tts_speech[:, self.hift_cache_dict[uuid]['speech_offset']:]
             self.hift_cache_dict[uuid]['speech_offset'] += tts_speech.shape[1]
         return tts_speech
+
+    def enable_llm_cuda_graph(self, max_cache_len=8192):
+        """Capture the LLM decode step into a CUDA graph; falls back to eager decoding on any failure."""
+        backbone = getattr(self.llm, 'llm', None)
+        if backbone is None or not torch.cuda.is_available() or hasattr(self.llm, 'vllm'):
+            logging.warning('LLM CUDA graph requested but not available on this setup')
+            return
+        try:
+            if self.fp16:
+                # keep autocast weight casts out of the captured graph
+                self.llm.half()
+            buckets = tuple(bucket for bucket in (1024, 2048, 4096, 8192) if bucket <= max_cache_len)
+            backbone.enable_cuda_graph(buckets=buckets, fp16=self.fp16)
+            logging.info('LLM CUDA graph enabled (buckets={}, fp16={})'.format(buckets, self.fp16))
+        except Exception:
+            backbone.graphs = {}
+            backbone.graph_state = None
+            logging.exception('Could not enable LLM CUDA graph, decoding falls back to eager mode')

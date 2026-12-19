@@ -22,6 +22,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from transformers import Qwen2ForCausalLM
+from transformers.cache_utils import Cache
 from torch.nn.utils.rnn import pad_sequence, unpad_sequence
 from cosyvoice.utils.common import IGNORE_ID
 from cosyvoice.transformer.label_smoothing_loss import LabelSmoothingLoss
@@ -225,10 +226,39 @@ class TransformerLM(torch.nn.Module):
             lm_input = self.speech_embedding.weight[top_ids].reshape(1, 1, -1)
 
 
+class _SlicedStaticCache(Cache):
+    """Expose a fixed-length view of a StaticCache so a captured graph only reads the slots
+    it will actually attend to; all storage is shared with the real cache."""
+
+    def __init__(self, cache, length):
+        super().__init__()
+        self._cache = cache
+        self.length = length
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        key_states = key_states.to(self._cache.key_cache[layer_idx].dtype)
+        value_states = value_states.to(self._cache.value_cache[layer_idx].dtype)
+        k_out, v_out = self._cache.update(key_states, value_states, layer_idx, cache_kwargs)
+        return k_out[:, :, :self.length], v_out[:, :, :self.length]
+
+    def get_seq_length(self, layer_idx=0):
+        return self._cache.get_seq_length(layer_idx)
+
+    def get_max_cache_shape(self):
+        return self.length
+
+
 class Qwen2Encoder(torch.nn.Module):
     def __init__(self, pretrain_path):
         super().__init__()
         self.model = Qwen2ForCausalLM.from_pretrained(pretrain_path)
+        # CUDA graph decode state, filled by enable_cuda_graph()
+        self.graphs = {}
+        self.graph_state = None
+        self.graph_max_len = 0
+        self.graph_fp16 = False
+        self._graph_pos = 0
+        self._graph_bucket = None
 
     def forward(self, xs: torch.Tensor, xs_lens: torch.Tensor):
         T = xs.size(1)
@@ -242,18 +272,121 @@ class Qwen2Encoder(torch.nn.Module):
         return outs.hidden_states[-1], masks.unsqueeze(1)
 
     def forward_one_step(self, xs, masks, cache=None):
-        input_masks = masks[:, -1, :]
-        outs = self.model(
+        if masks.dim() == 3:
+            # for a single-token step only the last causal-mask row is used, and it is all True
+            masks = masks[:, -1, :]
+        # call the backbone directly: the ForCausalLM lm_head logits are discarded by the caller
+        outs = self.model.model(
             inputs_embeds=xs,
-            attention_mask=input_masks,
-            output_hidden_states=True,
+            attention_mask=masks,
             return_dict=True,
             use_cache=True,
             past_key_values=cache,
         )
-        xs = outs.hidden_states[-1]
-        new_cache = outs.past_key_values
-        return xs, new_cache
+        return outs.last_hidden_state, outs.past_key_values
+
+    def enable_cuda_graph(self, buckets=(1024, 2048, 4096, 8192), fp16=False):
+        """Capture one decode step per KV-cache bucket. Every graph attends only the first
+        `bucket` slots of the shared static cache, so short sessions pay no attention cost
+        for slots they never use; synthesis falls back to eager decoding whenever
+        prompt_len + max_len exceeds the largest bucket."""
+        from transformers.cache_utils import StaticCache
+
+        buckets = sorted(set(int(bucket) for bucket in buckets))
+        qwen = self.model.model
+        device = next(qwen.parameters()).device
+        kv_dtype = torch.float16 if fp16 else torch.float32
+        self.graph_max_len = buckets[-1]
+        self.graph_fp16 = fp16
+        self.graphs = {}
+        cache = StaticCache(config=qwen.config, max_batch_size=1, max_cache_len=self.graph_max_len,
+                            device=device, dtype=kv_dtype)
+        self.graph_state = {
+            'xs': torch.zeros(1, 1, qwen.config.hidden_size, device=device, dtype=torch.float32),
+            'pos': torch.zeros(1, 1, dtype=torch.long, device=device),
+            'cache_pos': torch.zeros(1, dtype=torch.long, device=device),
+            'mask': torch.zeros(1, 1, 1, self.graph_max_len, device=device, dtype=kv_dtype),
+            'hidden': None,
+            'cache': cache,
+            'wrapped': {length: _SlicedStaticCache(cache, length) for length in buckets},
+        }
+        state = self.graph_state
+        state['masks'] = {length: state['mask'][..., :length] for length in buckets}
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), torch.cuda.amp.autocast(enabled=fp16):
+            for length in buckets:
+                self._graph_prepare_step(length)
+                for _ in range(3):
+                    self._graph_step_kernels(length)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        for length in buckets:
+            graph = torch.cuda.CUDAGraph()
+            self._graph_prepare_step(length)
+            with torch.cuda.graph(graph), torch.cuda.amp.autocast(enabled=fp16):
+                self._graph_step_kernels(length)
+            self.graphs[length] = graph
+
+    def _graph_prepare_step(self, length):
+        self._graph_bucket = length
+        self.graph_state['pos'].fill_(0)
+        self.graph_state['cache_pos'].fill_(0)
+        self._graph_fill_mask(1)
+
+    def _graph_step_kernels(self, length):
+        qwen = self.model.model
+        state = self.graph_state
+        cos, sin = qwen.rotary_emb(state['xs'], position_ids=state['pos'])
+        hidden = state['xs']
+        for layer in qwen.layers:
+            hidden = layer(hidden, attention_mask=state['masks'][length], position_ids=state['pos'],
+                           past_key_value=state['wrapped'][length], use_cache=True,
+                           cache_position=state['cache_pos'], position_embeddings=(cos, sin))[0]
+        hidden = qwen.norm(hidden)
+        if state['hidden'] is None:
+            state['hidden'] = torch.empty_like(hidden)
+        state['hidden'].copy_(hidden)
+
+    def graph_prefill(self, lm_input, max_len):
+        """Run the prompt eagerly into the static KV cache and arm the first decode position,
+        selecting the smallest captured bucket that fits prompt + max_len."""
+        state = self.graph_state
+        need = lm_input.shape[1] + max_len
+        bucket = next((length for length in sorted(state['wrapped']) if length >= need), None)
+        assert bucket is not None, 'decode length {} exceeds the largest captured graph'.format(need)
+        self._graph_bucket = bucket
+        cache = state['cache']
+        for key_cache, value_cache in zip(cache.key_cache, cache.value_cache):
+            key_cache.zero_()
+            value_cache.zero_()
+        seq_len = lm_input.shape[1]
+        outs = self.model.model(inputs_embeds=lm_input, attention_mask=None, use_cache=True,
+                                past_key_values=state['wrapped'][bucket],
+                                cache_position=torch.arange(seq_len, device=lm_input.device))
+        self._graph_pos = seq_len
+        state['pos'].fill_(self._graph_pos)
+        state['cache_pos'].fill_(self._graph_pos)
+        self._graph_fill_mask(self._graph_pos + 1)
+        # keep the (batch, seq, hidden) shape so the caller can slice the last position uniformly
+        return outs.last_hidden_state[:, -1:, :]
+
+    def graph_step(self, token_row):
+        """Replay the captured decode step for one token embedding; returns the next hidden state."""
+        state = self.graph_state
+        state['xs'].copy_(token_row.reshape(1, 1, -1))
+        self.graphs[self._graph_bucket].replay()
+        out = state['hidden']
+        self._graph_pos += 1
+        state['pos'].fill_(self._graph_pos)
+        state['cache_pos'].fill_(self._graph_pos)
+        self._graph_fill_mask(self._graph_pos + 1)
+        return out
+
+    def _graph_fill_mask(self, visible):
+        mask = self.graph_state['masks'][self._graph_bucket]
+        mask.fill_(torch.finfo(mask.dtype).min)
+        mask[..., :visible] = 0.0
 
 
 class Qwen2LM(TransformerLM):
@@ -539,11 +672,22 @@ class Qwen2LM(TransformerLM):
                 self.vllm_output_queue.pop(uuid)
         else:
             out_tokens = []
+            graphs = getattr(self.llm, 'graphs', None)
+            use_graph = bool(graphs) and lm_input.shape[1] + max_len <= self.llm.graph_max_len
             cache = None
+            masks = None
             for i in range(max_len):
-                y_pred, cache = self.llm.forward_one_step(lm_input,
-                                                          masks=torch.tril(torch.ones((1, lm_input.shape[1], lm_input.shape[1]), device=lm_input.device)).to(torch.bool),
-                                                          cache=cache)
+                if use_graph:
+                    if i == 0:
+                        y_pred = self.llm.graph_prefill(lm_input, max_len)
+                    else:
+                        y_pred = self.llm.graph_step(lm_input)
+                else:
+                    # reuse one all-True row instead of building a tril matrix on every step
+                    seq_len = lm_input.shape[1]
+                    if masks is None or masks.shape[1] < seq_len:
+                        masks = torch.ones((1, seq_len + max_len), dtype=torch.bool, device=lm_input.device)
+                    y_pred, cache = self.llm.forward_one_step(lm_input, masks=masks[:, :seq_len], cache=cache)
                 logp = self.llm_decoder(y_pred[:, -1]).log_softmax(dim=-1)
                 top_ids = self.sampling_ids(logp.squeeze(dim=0), out_tokens, sampling,
                                             ignore_eos=True if i < min_len else False,

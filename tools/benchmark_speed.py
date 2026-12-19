@@ -223,6 +223,8 @@ def run_chunk_check(model, collector, text, voice_kwargs, seed, out_dir):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model_dir', default='pretrained_models/Fun-CosyVoice3-0.5B')
+    parser.add_argument('--fp16', action='store_true', help='run the LLM and flow stages in fp16')
+    parser.add_argument('--llm-cuda-graph', action='store_true', help='capture the LLM decode step into a CUDA graph')
     parser.add_argument('--voice', default=None, help='saved voice profile name (default: first available)')
     parser.add_argument('--prompt-wav', default=None, help='reference wav if no saved voice should be used')
     parser.add_argument('--prompt-text', default=None, help='transcript of the reference wav')
@@ -254,7 +256,11 @@ def main():
     if used_gb > 2.0:
         print('WARNING: {:.1f} GiB of GPU memory is already in use ({});'.format(
             used_gb, torch.cuda.get_device_name()), 'stop the WebUI for a clean measurement.', flush=True)
-    print('PyTorch {}; {} CUDA {}'.format(torch.__version__, torch.cuda.get_device_name(), torch.version.cuda),
+    precision = 'fp16' if args.fp16 else 'fp32'
+    if args.llm_cuda_graph:
+        precision += '+cuda_graph'
+    print('PyTorch {}; {} CUDA {} ({})'.format(torch.__version__, torch.cuda.get_device_name(), torch.version.cuda,
+                                               precision),
           flush=True)
 
     text = DEFAULT_TEXT
@@ -263,7 +269,7 @@ def main():
         if not text:
             raise SystemExit('--text-file is empty')
 
-    model = AutoModel(model_dir=str(model_dir))
+    model = AutoModel(model_dir=str(model_dir), fp16=args.fp16, llm_cuda_graph=args.llm_cuda_graph)
     assert isinstance(model, CosyVoice3), 'expected CosyVoice3, got {}'.format(type(model).__name__)
 
     voice_kwargs = {}

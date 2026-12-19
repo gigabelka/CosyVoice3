@@ -370,6 +370,61 @@ def main():
     uvicorn.run(app, host=args.host, port=args.port)
 
 
+def warm_up_model(cosyvoice):
+    """Run one short streaming synthesis in the background so the first user request is not slow."""
+    import tempfile
+    import threading
+    import time
+
+    from cosyvoice.cli.longform import is_saved_voice
+
+    # long-prompt profiles (~30 s) often synthesize silence, which drops too many tokens
+    # for the streaming chunker; warm up on a short-prompt profile when one exists
+    def choose_voice():
+        stable, rest = [], []
+        for name, info in cosyvoice.frontend.spk2info.items():
+            if not is_saved_voice(info) or name.startswith('longform-'):
+                continue
+            tokens = int(info['llm_prompt_speech_token'].shape[1])
+            (stable if tokens <= 500 else rest).append(name)
+        return (stable + rest or [None])[0]
+
+    def run():
+        started = time.perf_counter()
+        temporary_profile = None
+        temporary_wav = None
+        try:
+            voice = choose_voice()
+            if voice is None:
+                # build a throwaway profile from a synthetic tone so the tokenizers still run once
+                import soundfile
+                sample_rate = 16000
+                tone = (0.3 * np.sin(2 * np.pi * 220.0 * np.arange(sample_rate) / sample_rate)).astype(np.float32)
+                fd, temporary_wav = tempfile.mkstemp(prefix='cosyvoice-warmup-', suffix='.wav')
+                os.close(fd)
+                soundfile.write(temporary_wav, tone, sample_rate)
+                voice = temporary_profile = 'longform-warmup'
+                cosyvoice.add_zero_shot_spk('', temporary_wav, voice)
+            warm_up_text = ('Проверка синтеза речи: модель прогревается, чтобы первый запрос '
+                            'пользователя не ждал загрузки вычислительных ядер.')
+            with cosyvoice.inference_lock:
+                list(cosyvoice.inference_zero_shot(warm_up_text, '', '', zero_shot_spk_id=voice, stream=True))
+            logging.info('Model warm-up finished in {:.1f} s'.format(time.perf_counter() - started))
+        except Exception:
+            logging.warning('Model warm-up failed; the first request may be slower', exc_info=True)
+        finally:
+            if temporary_profile:
+                with cosyvoice.inference_lock:
+                    cosyvoice.frontend.spk2info.pop(temporary_profile, None)
+            if temporary_wav:
+                try:
+                    os.unlink(temporary_wav)
+                except OSError:
+                    pass
+
+    threading.Thread(target=run, name='cosyvoice-warmup', daemon=True).start()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='127.0.0.1')
@@ -380,8 +435,15 @@ if __name__ == '__main__':
                         type=str,
                         default='pretrained_models/CosyVoice2-0.5B',
                         help='local path or modelscope repo id')
+    parser.add_argument('--fp16',
+                        action='store_true',
+                        help='run the LLM and flow stages in fp16 (faster, may change voice slightly)')
+    parser.add_argument('--llm_cuda_graph',
+                        action='store_true',
+                        help='capture the LLM decode step into a CUDA graph (CosyVoice3 only)')
     args = parser.parse_args()
-    cosyvoice = AutoModel(model_dir=args.model_dir)
+    cosyvoice = AutoModel(model_dir=args.model_dir, fp16=args.fp16, llm_cuda_graph=args.llm_cuda_graph)
+    warm_up_model(cosyvoice)
 
     sft_spk = [voice for voice, info in cosyvoice.frontend.spk2info.items() if 'embedding' in info]
     if len(sft_spk) == 0:
