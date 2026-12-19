@@ -191,25 +191,19 @@ def run_chunk_check(model, collector, text, voice_kwargs, seed, out_dir):
     tokens = list(collector['tokens'])
     if len(tokens) < 25:
         raise RuntimeError('chunk-check: only {} speech tokens collected'.format(len(tokens)))
-    original_llm_job = model.model.llm_job
     original_hop = model.model.token_hop_len
 
-    def fixed_llm_job(text_arg, prompt_text, llm_prompt_speech_token, llm_embedding, uuid, sampling_options=None):
-        model.model.tts_speech_token_dict[uuid] = list(tokens)
-        model.model.llm_end_dict[uuid] = True
-
-    model.model.llm_job = fixed_llm_job
+    model_input = request._model_input(segment_text)
+    model_input['source_speech_token'] = torch.tensor([tokens])
     wavs, counts = [], []
     try:
         for start_hop in (25, 100):
             model.model.token_hop_len = start_hop
-            model_input = request._model_input(segment_text)
             chunks = [output['tts_speech'] for output in
                       model.model.tts(**model_input, stream=True, release_cache=False, n_timesteps=5)]
             wavs.append(torch.cat(chunks, dim=-1))
             counts.append(len(chunks))
     finally:
-        model.model.llm_job = original_llm_job
         model.model.token_hop_len = original_hop
     n = min(wavs[0].shape[1], wavs[1].shape[1])
     max_diff = (wavs[0][:, :n] - wavs[1][:, :n]).abs().max().item()

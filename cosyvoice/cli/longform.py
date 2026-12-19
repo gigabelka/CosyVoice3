@@ -8,12 +8,14 @@ import secrets
 import tempfile
 import threading
 from collections import deque
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
 
+from cosyvoice.cli.model import SynthesisControl
 from cosyvoice.utils.common import set_all_random_seed
 
 V3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
@@ -338,15 +340,17 @@ class LongformRequest:
             return frontend.frontend_instruct(text, self.voice_id, self.instruction)
         raise LongformError('Unsupported synthesis mode.')
 
-    def synthesize(self, segment, n_timesteps=None, sampling_options=None):
+    def synthesize(self, segment, n_timesteps=None, sampling_options=None, synthesis=None):
         model_input = self._model_input(segment.text)
         options = {}
         if n_timesteps is not None and self.supports_flow_steps:
             options['n_timesteps'] = n_timesteps
         if sampling_options:
             options['sampling_options'] = dict(sampling_options)
-        for output in self.model.inference_prepared(model_input, stream=True, release_cache=False, **options):
-            yield output['tts_speech']
+        with closing(self.model.inference_prepared(model_input, stream=True, release_cache=False,
+                                                   synthesis=synthesis, **options)) as outputs:
+            for output in outputs:
+                yield output['tts_speech']
 
 
 def prepare_longform_request(model, *, mode, tts_text, spk_id='', prompt_text='', prompt_wav=None,
@@ -465,6 +469,7 @@ class LongformSession:
         self._cleanup_lock = threading.Lock()
         self._released = False
         self._thread = None
+        self._synthesis = None
         self._boundary_overlap = max(0, int(round(self.sample_rate * self.settings.boundary_overlap_seconds)))
         self.finished_at = None
 
@@ -524,7 +529,12 @@ class LongformSession:
 
     def cancel(self):
         with self.condition:
+            if self.cancelled:
+                return
             self.cancelled = True
+            self.events = deque(event for event in self.events if event[0] != 'audio')
+            if self._synthesis is not None:
+                self._synthesis.cancel()
             self.condition.notify_all()
 
     def close(self):
@@ -568,37 +578,39 @@ class LongformSession:
         mixed = previous[:overlap] * np.cos(ramp) + current[:overlap] * np.sin(ramp)
         return np.concatenate([mixed, previous[overlap:], current[overlap:]])
 
-    def _emit_segment(self, segment, final_segment, n_timesteps, sampling_options):
+    def _emit_segment(self, segment, final_segment, n_timesteps, sampling_options, synthesis):
         first_chunk = True
         started_at = perf_counter()
         first_audio_at = None
         first_audio_delay = None
         synced_audio_seconds = 0.0
-        for tensor in self.request.synthesize(segment, n_timesteps=n_timesteps, sampling_options=sampling_options):
-            if not self._wait_for_turn():
-                continue
-            samples = tensor.detach().float().cpu().numpy().reshape(-1)
-            if samples.size == 0:
-                continue
-            if first_audio_at is None:
-                first_audio_at = perf_counter()
-                first_audio_delay = first_audio_at - started_at
-            synced_audio_seconds += samples.size / self.sample_rate
-            if first_chunk and self._carry is not None:
-                samples = self._crossfade(self._carry, samples)
-                self._carry = None
-            first_chunk = False
-            overlap = self._boundary_overlap
-            if overlap == 0:
-                self._emit_audio(samples)
-                continue
-            if self._carry is not None:
-                samples = np.concatenate([self._carry, samples])
-            if samples.size > overlap:
-                self._emit_audio(samples[:-overlap])
-                self._carry = samples[-overlap:].copy()
-            else:
-                self._carry = samples
+        with closing(self.request.synthesize(segment, n_timesteps=n_timesteps, sampling_options=sampling_options,
+                                             synthesis=synthesis)) as chunks:
+            for tensor in chunks:
+                if not self._wait_for_turn():
+                    break
+                samples = tensor.detach().float().cpu().numpy().reshape(-1)
+                if samples.size == 0:
+                    continue
+                if first_audio_at is None:
+                    first_audio_at = perf_counter()
+                    first_audio_delay = first_audio_at - started_at
+                synced_audio_seconds += samples.size / self.sample_rate
+                if first_chunk and self._carry is not None:
+                    samples = self._crossfade(self._carry, samples)
+                    self._carry = None
+                first_chunk = False
+                overlap = self._boundary_overlap
+                if overlap == 0:
+                    self._emit_audio(samples)
+                    continue
+                if self._carry is not None:
+                    samples = np.concatenate([self._carry, samples])
+                if samples.size > overlap:
+                    self._emit_audio(samples[:-overlap])
+                    self._carry = samples[-overlap:].copy()
+                else:
+                    self._carry = samples
         if final_segment and not self.cancelled and self._carry is not None:
             self._emit_audio(self._carry)
             self._carry = None
@@ -619,21 +631,33 @@ class LongformSession:
                 if not self._wait_for_turn():
                     break
                 fast, n_timesteps = self._flow_steps_for_next_segment()
-                self._emit_json({'type': 'segment', 'state': 'start', 'index': segment.index, 'text': segment.text,
-                                 'fast': fast, 'flow_steps': n_timesteps})
-                self._emit_segment(segment, final_segment=position == total - 1, n_timesteps=n_timesteps,
-                                   sampling_options=sampling_options)
-                if self.cancelled:
-                    break
-                self._emit_json({'type': 'segment', 'state': 'end', 'index': segment.index})
-            if self.cancelled:
-                self._emit_json({'type': 'cancelled'})
-            else:
-                self._emit_json({'type': 'done'})
+                with self.condition:
+                    if self.cancelled:
+                        break
+                    synthesis = self._synthesis = SynthesisControl()
+                    self._emit_json({'type': 'segment', 'state': 'start', 'index': segment.index, 'text': segment.text,
+                                     'fast': fast, 'flow_steps': n_timesteps})
+                try:
+                    self._emit_segment(segment, final_segment=position == total - 1, n_timesteps=n_timesteps,
+                                       sampling_options=sampling_options, synthesis=synthesis)
+                finally:
+                    with self.condition:
+                        self._synthesis = None
+                with self.condition:
+                    if self.cancelled:
+                        break
+                    self._emit_json({'type': 'segment', 'state': 'end', 'index': segment.index})
+            with self.condition:
+                self._emit_json({'type': 'cancelled' if self.cancelled else 'done'})
         except Exception:
             logging.exception('Long-form synthesis failed')
-            self._emit_json({'type': 'error', 'message': 'Speech synthesis failed for this text.'})
+            with self.condition:
+                if self.cancelled:
+                    self._emit_json({'type': 'cancelled'})
+                else:
+                    self._emit_json({'type': 'error', 'message': 'Speech synthesis failed for this text.'})
         finally:
+            self._carry = None
             self._release_resources()
 
     def _release_resources(self):

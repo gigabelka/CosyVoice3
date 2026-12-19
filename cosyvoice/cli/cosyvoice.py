@@ -91,7 +91,7 @@ class CosyVoice:
                 os.unlink(temporary)
 
     def _model_tts(self, model_input, stream=False, speed=1.0, release_cache=True, n_timesteps=None,
-                   sampling_options=None):
+                   sampling_options=None, synthesis=None):
         # The LLM thread, CUDA stream and caches are shared by the whole model, so one
         # generation must finish before another one starts on the same instance.
         if (n_timesteps is not None or sampling_options) and not isinstance(self, CosyVoice3):
@@ -101,17 +101,18 @@ class CosyVoice:
         flow_options = {} if n_timesteps is None else {'n_timesteps': n_timesteps}
         if sampling_options:
             flow_options['sampling_options'] = dict(sampling_options)
+        if synthesis is not None:
+            flow_options['synthesis'] = synthesis
         with self.inference_lock:
-            for model_output in self.model.tts(**model_input, stream=stream, speed=speed, release_cache=release_cache,
-                                               **flow_options):
-                yield model_output
+            if synthesis is None or not synthesis.cancelled:
+                yield from self.model.tts(**model_input, stream=stream, speed=speed, release_cache=release_cache,
+                                          **flow_options)
 
     def inference_prepared(self, model_input, stream=False, speed=1.0, release_cache=True, n_timesteps=None,
-                           sampling_options=None):
+                           sampling_options=None, synthesis=None):
         """Synthesize one already prepared model input without another text split."""
-        for model_output in self._model_tts(model_input, stream=stream, speed=speed, release_cache=release_cache,
-                                            n_timesteps=n_timesteps, sampling_options=sampling_options):
-            yield model_output
+        yield from self._model_tts(model_input, stream=stream, speed=speed, release_cache=release_cache,
+                                   n_timesteps=n_timesteps, sampling_options=sampling_options, synthesis=synthesis)
 
     def release_cuda_cache(self):
         with self.inference_lock:
