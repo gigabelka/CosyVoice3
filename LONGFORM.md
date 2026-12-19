@@ -414,6 +414,12 @@ server between events is normal — synthesis of a segment can take tens of seco
 - **Default voice is resolved at session creation.** Changing it mid-session has no effect
   on already-created sessions.
 - **Idle sessions expire** after 15 minutes if never claimed.
+- **Text boundaries.** Russian number normalization keeps spaces after sentence punctuation
+  and does not treat a dot inside `1.5`, `2.0.1`, `03.05.2026` or `example.com` as a sentence
+  break. Phrase splitting understands `…`, closing quotes/brackets and line breaks. If one
+  phrase still exceeds `target_tokens` (for example a long list without full stops), it is
+  split at clause boundaries, then spaces, then characters, so no planned segment is larger
+  than `target_tokens`.
 
 ---
 

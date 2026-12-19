@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -244,15 +245,69 @@ def save_default_voice(model, name):
     return name
 
 
+def _split_phrase_to_budget(text, measure_tokens, limit):
+    """Split one over-budget phrase at clause boundaries, spaces, then characters."""
+    if measure_tokens(text) <= limit:
+        return [text]
+    clauses = [part.strip() for part in re.split(r'(?<=[,;:—–])\s+', text) if part.strip()]
+    if len(clauses) == 1:
+        clauses = [part for part in text.split() if part]
+    if len(clauses) > 1:
+        chunks = []
+        current = ""
+        for clause in clauses:
+            if not current:
+                current = clause
+            elif measure_tokens(current + " " + clause) <= limit:
+                current += " " + clause
+            else:
+                chunks.append(current)
+                current = clause
+        if current:
+            chunks.append(current)
+        if len(chunks) > 1 or (chunks and measure_tokens(chunks[0]) <= limit):
+            pieces = []
+            for chunk in chunks:
+                if measure_tokens(chunk) > limit:
+                    pieces.extend(_split_phrase_to_budget(chunk, measure_tokens, limit))
+                else:
+                    pieces.append(chunk)
+            return pieces
+    # A single word longer than the budget (or an endless unbreakable clause):
+    # a character split is the last resort, still preferable to one enormous
+    # segment on which the speech model can stop early or start repeating.
+    chunks = []
+    current = ""
+    for char in text:
+        if current and measure_tokens(current + char) > limit:
+            chunks.append(current)
+            current = char
+        else:
+            current += char
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def plan_segments(phrases, measure_tokens=None, target_tokens=DEFAULT_TARGET_TOKENS):
-    """Keep the first phrase short and merge later phrases up to a token budget."""
-    phrases = [phrase.strip() for phrase in phrases if phrase and phrase.strip()]
-    if not phrases:
-        return []
+    """Keep the first phrase short, merge later ones, and split over-budget phrases."""
     if measure_tokens is None:
         measure_tokens = lambda text: max(1, len(text.split()))
     if target_tokens < 1:
         target_tokens = 1
+    phrases = [phrase.strip() for phrase in phrases if phrase and phrase.strip()]
+    if not phrases:
+        return []
+
+    budgeted = []
+    for phrase in phrases:
+        if measure_tokens(phrase) > target_tokens:
+            budgeted.extend(_split_phrase_to_budget(phrase, measure_tokens, target_tokens))
+        else:
+            budgeted.append(phrase)
+    phrases = [phrase.strip() for phrase in budgeted if phrase and phrase.strip()]
+    if not phrases:
+        return []
 
     segments = [phrases[0]]
     merged = []

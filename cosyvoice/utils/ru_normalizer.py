@@ -20,6 +20,12 @@ _MONTHS = ('января|февраля|марта|апреля|мая|июня|
            'октября|ноября|декабря')
 _CURRENCIES = {'$': 'долларов', '€': 'евро', '£': 'фунтов', '₽': 'рублей'}
 
+# A single dot between digits is a decimal fraction, not a date: the Russian
+# FST reads "1.5" as "первое мая" (day.month), while "1,5" is verbalized as
+# "одна целая пять десятых". Dotted dates (03.05.2026) and versions (2.0.1)
+# contain more than one dot and deliberately do not match this rule.
+_DECIMAL_DOT_RE = re.compile(r'(?<![\d.])(\d+)\.(\d+)(?!\d)(?!\.\d)')
+
 _PRE_RULES = [
     # day of month before a genitive month name: "3 января" -> "3-го января"
     (re.compile(r'(?<![\d-])(\d{1,2})\s+(?=(?:' + _MONTHS + r')\b)'), r'\1-го '),
@@ -58,12 +64,16 @@ _TIME_RE = re.compile(r'time \{([^{}]*)\}')
 _KEY_VALUE_RE = re.compile(r'(\w+): "((?:[^"\\]|\\.)*)"')
 # key order taken from the wetext repo: ru/tn/token_orders.json
 _TIME_KEYS = ('hours', 'minutes', 'past_minutes', 'past_hour', 'to_minutes', 'to_hour')
-_SENTENCE_RE = re.compile(r'[^.!?\n]+(?:[.!?…]+[»"\'”’)]*\s*|$)')
+# A sentence ends after `.?!…` (and optional closing quotes/brackets) only when
+# whitespace, the end of the line or an uppercase letter follows. A period
+# inside `1.5`, `2.0.1`, `example.com` or `т.е.` is not a sentence boundary.
+_SENTENCE_END_RE = re.compile(r'[.!?…]+[»"\'”’)\]]*(?=\s|$|[A-ZА-ЯЁ])')
 _MULTI_SPACE_RE = re.compile(r' {2,}')
 
 
 def preprocess(text):
     """Rewrite date, range and currency constructs into forms the FSTs inflect well."""
+    text = _DECIMAL_DOT_RE.sub(r'\1,\2', text)
     for pattern, replacement in _PRE_RULES:
         text = pattern.sub(replacement, text)
     return text
@@ -128,6 +138,10 @@ _LETTER_RE = re.compile(r'[^\W\d_]', re.UNICODE)  # any letter, Cyrillic or Lati
 
 def spell_out_digits(text):
     """Replace every remaining run of digits with Russian words."""
+    # `2.0.1` and IP-like tokens are read with the word "точка": leaving the
+    # dots as punctuation would make the phrase splitter cut a version number
+    # into separate sentences.
+    text = re.sub(r'(?<=\d)\.(?=\d)', ' точка ', text)
     out = []
     last = 0
     for match in re.finditer(r'\d+', text):
@@ -217,18 +231,38 @@ class RussianNormalizer:
             normalized_lines = []
             for line in text.splitlines():
                 pieces = []
-                for sentence in _SENTENCE_RE.findall(line):
-                    if not sentence.strip() or not any(c.isdigit() for c in sentence):
+                for sentence in _split_sentence_pieces(line):
+                    body = sentence.rstrip(' \t')
+                    trailing_space = sentence[len(body):]
+                    if not body.strip() or not any(c.isdigit() for c in body):
                         pieces.append(sentence)
                         continue
-                    normalized = self._fst_normalize(sentence)
+                    normalized = self._fst_normalize(body)
                     if not normalized.strip():
                         if not self._empty_warned:
                             logging.warning('russian verbalizer returned no result, '
                                             'falling back to plain number words')
                             self._empty_warned = True
-                        normalized = spell_out_digits(preprocess(sentence))
-                    pieces.append(normalized)
+                        normalized = spell_out_digits(preprocess(body))
+                    # The FST verbalizer strips trailing whitespace. Put the
+                    # original separator back, otherwise "было. Потом" becomes
+                    # "было.Потом" in the text sent to the tokenizer.
+                    pieces.append(normalized + trailing_space)
                 normalized_lines.append(''.join(pieces))
             # spell out whatever the FSTs passed through, e.g. "18A" or "№7"
             return spell_out_digits('\n'.join(normalized_lines))
+
+
+def _split_sentence_pieces(line):
+    """Split one line after sentence punctuation, keeping its trailing spaces."""
+    pieces = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(line):
+        end = match.end()
+        while end < len(line) and line[end] in ' \t':
+            end += 1
+        pieces.append(line[start:end])
+        start = end
+    if start < len(line):
+        pieces.append(line[start:])
+    return pieces

@@ -160,6 +160,49 @@ class StreamLifecycleTests(unittest.TestCase):
         engine.abort_request.assert_called_once_with(['test'])
         self.assertFalse(llm.vllm_output_queue)
 
+    def qwen2_llm_budgets(self, text_tokens, decoded=None):
+        lm = Qwen2LM.__new__(Qwen2LM)
+        lm.llm = SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(
+            embed_tokens=lambda text: torch.zeros(1, text.shape[1], 2))))
+        lm.speech_embedding = SimpleNamespace(weight=torch.zeros(16, 2))
+        lm.llm_embedding = SimpleNamespace(weight=torch.zeros(16, 2))
+        lm.sos = 14
+        lm.task_id = 15
+        lm.llm_input_size = 2
+        if decoded is not None:
+            lm.tokenizer = SimpleNamespace(decode=lambda tokens, value=decoded: value)
+        budgets = []
+
+        def wrapper(lm_input, sampling, min_len, max_len, uuid, sampling_options=None):
+            budgets.append((min_len, max_len))
+            if False:
+                yield
+
+        lm.inference_wrapper = wrapper
+        list(lm.inference(
+            text=torch.zeros(1, text_tokens, dtype=torch.int32),
+            text_len=torch.tensor([text_tokens], dtype=torch.int32),
+            prompt_text=torch.zeros(1, 0, dtype=torch.int32),
+            prompt_text_len=torch.tensor([0], dtype=torch.int32),
+            prompt_speech_token=torch.zeros(1, 0, dtype=torch.int32),
+            prompt_speech_token_len=torch.tensor([0], dtype=torch.int32),
+            embedding=torch.zeros(0, 192),
+        ))
+        self.assertEqual(len(budgets), 1)
+        return budgets[0]
+
+    def test_qwen2_llm_min_speech_budget_uses_upstream_ratio_without_russian_vowels(self):
+        self.assertEqual(self.qwen2_llm_budgets(5), (10, 100))
+        self.assertEqual(self.qwen2_llm_budgets(5, 'Hello world'), (10, 100))
+
+    def test_qwen2_llm_min_speech_budget_counts_syllables_not_punctuation_or_stress(self):
+        text = 'Да, э́то прове́рка ре́чи.'
+        # 8 Cyrillic vowels -> 32 speech tokens; the same text with more
+        # punctuation and stress marks raises the text-token count but not the
+        # syllable-based budget.
+        self.assertEqual(self.qwen2_llm_budgets(8, text), (32, 160))
+        self.assertEqual(self.qwen2_llm_budgets(12, text), (32, 240))
+
 
 if __name__ == '__main__':
     unittest.main()

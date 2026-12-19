@@ -31,6 +31,14 @@ from cosyvoice.utils.file_utils import logging
 from cosyvoice.utils.mask import make_pad_mask
 from cosyvoice.utils.onnx import SpeechTokenExtractor, online_feature, onnx_path
 
+RUSSIAN_VOWELS = 'аеёиоуыэюя'
+RUSSIAN_SPEECH_TOKENS_PER_VOWEL = 4
+
+
+def _scalar_int(value):
+    item = getattr(value, 'item', None)
+    return int(item()) if callable(item) else int(value)
+
 
 class TransformerLM(torch.nn.Module):
     def __init__(
@@ -167,6 +175,34 @@ class TransformerLM(torch.nn.Module):
         top_ids = self.sampling(weighted_scores, decoded_tokens, sampling, **options)
         return top_ids
 
+    def speech_token_floor(self, text, prompt_text_len, text_len, min_token_text_ratio):
+        """Minimum number of speech tokens before a stop token is allowed.
+
+        Russian Qwen word pieces are a poor proxy for spoken length: a comma,
+        a period or a combining stress mark adds text tokens but no syllable,
+        while a long word can pack many syllables into very few tokens.  The
+        upstream fixed token ratio then either lets the model choose EOS
+        before the sentence is finished (the tail is skipped) or forces it to
+        keep talking after the end (repetition/looping).  For Cyrillic text,
+        floor the budget by the number of vowels (syllables) instead; keep
+        the ordinary token ratio for other scripts and as the lower bound.
+        """
+        text_tokens = _scalar_int(text_len) - _scalar_int(prompt_text_len)
+        floor = int(text_tokens * min_token_text_ratio)
+        tokenizer = getattr(self, 'tokenizer', None)
+        if tokenizer is None:
+            return floor
+        try:
+            # `text` here is only the text to synthesize; prompt_text is
+            # concatenated to it later in inference(). Decode the whole row.
+            rendered = tokenizer.decode(text[0].tolist())
+        except Exception:
+            return floor
+        vowels = sum(1 for character in rendered.lower() if character in RUSSIAN_VOWELS)
+        if vowels:
+            floor = max(floor, vowels * RUSSIAN_SPEECH_TOKENS_PER_VOWEL)
+        return floor
+
     @torch.inference_mode()
     def inference(
             self,
@@ -183,6 +219,7 @@ class TransformerLM(torch.nn.Module):
             uuid: str = '',
     ) -> Generator[torch.Tensor, None, None]:
         device = text.device
+        min_len = self.speech_token_floor(text, prompt_text_len, text_len, min_token_text_ratio)
         text = torch.concat([prompt_text, text], dim=1)
         text_len += prompt_text_len
         text = self.text_embedding(text)
@@ -207,8 +244,7 @@ class TransformerLM(torch.nn.Module):
             prompt_speech_token_emb = torch.zeros(1, 0, self.llm_input_size, dtype=text.dtype).to(device)
         lm_input = torch.concat([sos_emb, embedding, text, task_id_emb, prompt_speech_token_emb], dim=1)
 
-        # 4. cal min/max_length
-        min_len = int((text_len - prompt_text_len) * min_token_text_ratio)
+        # 4. cal max_length (min_len is the syllable-aware speech budget)
         max_len = int((text_len - prompt_text_len) * max_token_text_ratio)
 
         # 5. step by step decode
@@ -612,6 +648,7 @@ class Qwen2LM(TransformerLM):
             sampling_options: dict | None = None,
     ) -> Generator[torch.Tensor, None, None]:
         device = text.device
+        min_len = self.speech_token_floor(text, prompt_text_len, text_len, min_token_text_ratio)
         text = torch.concat([prompt_text, text], dim=1)
         text_len += prompt_text_len
         text_emb = self.llm.model.model.embed_tokens(text)
@@ -634,8 +671,7 @@ class Qwen2LM(TransformerLM):
             prompt_speech_token_emb = torch.zeros(1, 0, self.llm_input_size, dtype=text_emb.dtype).to(device)
         lm_input = torch.concat([sos_emb, text_emb, task_id_emb, prompt_speech_token_emb], dim=1)
 
-        # 4. cal min/max_length
-        min_len = int((text_len - prompt_text_len) * min_token_text_ratio)
+        # 4. cal max_length (min_len is the syllable-aware speech budget)
         max_len = int((text_len - prompt_text_len) * max_token_text_ratio)
 
         # 5. step by step decode
