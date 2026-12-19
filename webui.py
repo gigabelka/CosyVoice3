@@ -23,6 +23,7 @@ import numpy as np
 import torch
 import torchaudio
 from gradio.routes import templates
+from gradio.themes.utils.fonts import Font, GoogleFont, LocalFont
 from jinja2 import FunctionLoader
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -278,6 +279,16 @@ def use_english_gradio_locale():
     templates.env.loader = FunctionLoader(load_template)
 
 
+def webui_theme():
+    # Gradio 5.4 turns every plain string in a theme's font stack into a "local" font and emits
+    # @font-face rules for static/fonts/<name>/<name>-<weight>.woff2. The generic names of the
+    # default theme ("ui-sans-serif", "system-ui", ...) are not shipped files, so the browser
+    # gets a 404 for each of them on page load. Font objects skip the @font-face rule.
+    return gr.themes.Default(
+        font=[GoogleFont('Source Sans Pro'), Font('ui-sans-serif'), Font('system-ui'), Font('sans-serif')],
+        font_mono=[LocalFont('IBM Plex Mono'), Font('ui-monospace'), Font('Consolas'), Font('monospace')])
+
+
 def update_mode(mode):
     return (
         change_instruction(mode),
@@ -297,7 +308,7 @@ def main():
     default_mode = modes[0][1]
     voices = [(pretrained_voice_labels.get(voice, voice), voice) for voice in sft_spk]
     model_queue = {'concurrency_id': 'cosyvoice-model', 'concurrency_limit': 1}
-    with gr.Blocks(title='CosyVoice', delete_cache=(3600, 3600)) as demo:
+    with gr.Blocks(title='CosyVoice', theme=webui_theme(), delete_cache=(3600, 3600)) as demo:
         gr.Markdown("### Source code: [CosyVoice](https://github.com/FunAudioLLM/CosyVoice) \
                     | Pretrained models: [CosyVoice-300M](https://www.modelscope.cn/models/iic/CosyVoice-300M) \
                     [CosyVoice-300M-Instruct](https://www.modelscope.cn/models/iic/CosyVoice-300M-Instruct) \
