@@ -22,9 +22,9 @@ from typing import Callable
 import torchaudio.compliance.kaldi as kaldi
 import os
 import re
-import inflect
 from cosyvoice.utils.file_utils import logging, load_wav
-from cosyvoice.utils.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, spell_out_number, split_paragraph, is_only_punctuation
+from cosyvoice.utils.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, split_paragraph, is_only_punctuation
+from cosyvoice.utils.ru_normalizer import RussianNormalizer, spell_out_digits
 
 
 class CosyVoiceFrontEnd:
@@ -53,7 +53,6 @@ class CosyVoiceFrontEnd:
         else:
             self.spk2info = {}
         self.allowed_special = allowed_special
-        self.inflect_parser = inflect.engine()
         # NOTE compatible when no text frontend tool is avaliable
         try:
             import ttsfrd
@@ -67,14 +66,17 @@ class CosyVoiceFrontEnd:
         except:
             try:
                 from wetext import Normalizer as ZhNormalizer
-                from wetext import Normalizer as EnNormalizer
                 self.zh_tn_model = ZhNormalizer(remove_erhua=False)
-                self.en_tn_model = EnNormalizer()
                 self.text_frontend = 'wetext'
                 logging.info('use wetext frontend')
             except:
                 self.text_frontend = ''
                 logging.info('no frontend is avaliable')
+        self.ru_tn_model = RussianNormalizer.from_wetext_cache()
+        if self.ru_tn_model is not None:
+            logging.info('use russian text normalization for numbers')
+        else:
+            logging.warning('russian number normalizer is unavailable, digits are read with the builtin fallback')
 
 
     def _extract_text_token(self, text):
@@ -153,9 +155,11 @@ class CosyVoiceFrontEnd:
                 texts = list(split_paragraph(text, partial(self.tokenizer.encode, allowed_special=self.allowed_special), "zh", token_max_n=80,
                                              token_min_n=60, merge_len=20, comma_split=False))
             else:
-                if self.text_frontend == 'wetext':
-                    text = self.en_tn_model.normalize(text)
-                text = spell_out_number(text, self.inflect_parser)
+                # digits are always read as Russian words, also in text without Cyrillic
+                if self.ru_tn_model is not None:
+                    text = self.ru_tn_model.normalize(text)
+                else:
+                    text = spell_out_digits(text)
                 texts = list(split_paragraph(text, partial(self.tokenizer.encode, allowed_special=self.allowed_special), "en", token_max_n=80,
                                              token_min_n=60, merge_len=20, comma_split=False))
         texts = [i for i in texts if not is_only_punctuation(i)]
