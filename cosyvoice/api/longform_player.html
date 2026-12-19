@@ -31,6 +31,7 @@
   .settings-group { grid-column: 1 / -1; margin: 14px 0 0; padding-top: 10px; border-top: 1px solid #263140; color: var(--muted); font-size: .8rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
   .settings-group:first-child { margin-top: 8px; padding-top: 0; border-top: 0; }
   .field-hint { margin-top: 3px; color: var(--muted); font-size: .78rem; }
+  #setDefault { margin-top: 8px; }
   .readonly { align-self: end; padding-bottom: 8px; color: var(--muted); font-size: .85rem; line-height: 1.45; }
   .settings-actions { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
   .hidden { display: none !important; }
@@ -66,6 +67,8 @@
     <div id="savedRow" class="hidden">
       <label for="savedVoice">Saved voice</label>
       <select id="savedVoice"><option value="">Use reference audio</option></select>
+      <button id="setDefault" type="button" class="secondary">Use by default</button>
+      <div id="defaultVoiceHint" class="field-hint"></div>
     </div>
   </div>
 
@@ -102,12 +105,9 @@
           <option value="9">9 steps</option>
           <option value="8">8 steps</option>
           <option value="7">7 steps</option>
-          <option value="6">6 steps</option>
-          <option value="5" selected>5 steps (default)</option>
-          <option value="4">4 steps</option>
-          <option value="3">3 steps</option>
-          <option value="2">2 steps</option>
-          <option value="1">1 step - minimum quality, fastest</option>
+          <option value="6" selected>6 steps (default)</option>
+          <option value="5">5 steps</option>
+          <option value="4">4 steps - minimum quality, fastest</option>
         </select>
         <div class="field-hint">Flow matching steps: more steps refine detail, fewer steps run faster.</div>
       </div>
@@ -186,11 +186,12 @@
   const resetSettingsBtn = $('resetSettings'), startBufferEl = $('startBuffer');
   const voiceRow = $('voiceRow'), voiceEl = $('voice');
   const savedRow = $('savedRow'), savedEl = $('savedVoice'), referenceRow = $('referenceRow');
+  const setDefaultBtn = $('setDefault'), defaultVoiceHint = $('defaultVoiceHint');
   const referenceEl = $('reference'), transcriptRow = $('transcriptRow'), promptEl = $('promptText');
   const instructionRow = $('instructionRow'), instructEl = $('instructText');
   const generateBtn = $('generate'), pauseBtn = $('pause'), stopBtn = $('stop');
   const statusEl = $('status'), segmentEl = $('segment'), bufferBar = $('bufferBar');
-  let options = { modes: [], pretrained_voices: [], saved_voices: [], is_cosyvoice3: false };
+  let options = { modes: [], pretrained_voices: [], saved_voices: [], default_voice: '', is_cosyvoice3: false };
   let player = null;
   const BUFFER_FAST_START_SECONDS = 2.5;
   const BUFFER_SMOOTH_START_SECONDS = 5;
@@ -324,6 +325,19 @@
     instructionRow.classList.toggle('hidden', !(mode === 'instruct' || mode === 'instruct2'));
   }
 
+  function renderDefaultVoice() {
+    const defaultVoice = options.default_voice || '';
+    for (const option of savedEl.options) {
+      if (!option.value) { option.textContent = 'Use reference audio'; continue; }
+      option.textContent = option.value === defaultVoice ? `${option.value} (default)` : option.value;
+    }
+    const willClear = savedEl.value !== '' && savedEl.value === defaultVoice;
+    setDefaultBtn.textContent = willClear ? 'Clear default' : 'Use by default';
+    defaultVoiceHint.textContent = defaultVoice
+      ? `Default voice: ${defaultVoice}. It is used whenever no saved voice is selected, including API requests.`
+      : 'No default voice; requests without a saved voice use the reference audio.';
+  }
+
   async function loadOptions() {
     try {
       const response = await fetch('/longform/options');
@@ -349,9 +363,13 @@
         option.textContent = voice;
         savedEl.appendChild(option);
       }
+      const defaultVoice = options.default_voice || '';
+      savedEl.value = defaultVoice && [...savedEl.options].some((option) => option.value === defaultVoice)
+        ? defaultVoice : '';
       const preferred = options.modes.find((mode) => mode.value === 'zero_shot');
       if (preferred) modeEl.value = preferred.value;
       updateVisibility();
+      renderDefaultVoice();
       applySettingsDefaults();
     } catch (error) {
       setStatus(error.message, true);
@@ -556,6 +574,7 @@
     const trainedVoice = mode === 'sft' || mode === 'instruct';
     const savedVoice = mode === 'zero_shot' || mode === 'cross_lingual';
     form.append('spk_id', trainedVoice ? voiceEl.value : (savedVoice ? savedEl.value : ''));
+    form.append('default_voice', savedVoice && savedEl.value === '' ? 'off' : 'auto');
     if (mode === 'zero_shot' && !zeroSaved) form.append('prompt_text', promptEl.value.trim());
     if (mode === 'instruct' || mode === 'instruct2') form.append('instruct_text', instructEl.value.trim());
     if (needsReference) form.append('prompt_wav', referenceEl.files[0]);
@@ -631,6 +650,24 @@
 
   generateBtn.addEventListener('click', startGeneration);
   resetSettingsBtn.addEventListener('click', applySettingsDefaults);
+  setDefaultBtn.addEventListener('click', async () => {
+    const target = savedEl.value === (options.default_voice || '') ? '' : savedEl.value;
+    const body = new FormData();
+    body.append('spk_id', target);
+    setDefaultBtn.disabled = true;
+    try {
+      const response = await fetch('/longform/default-voice', { method: 'POST', body });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not save the default voice.');
+      options.default_voice = data.default_voice || '';
+      renderDefaultVoice();
+      setStatus(options.default_voice ? `Default voice: ${options.default_voice}.` : 'Default voice cleared.');
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      setDefaultBtn.disabled = false;
+    }
+  });
   pauseBtn.addEventListener('click', async () => {
     if (!player) return;
     if (player.paused) {
@@ -653,7 +690,7 @@
   });
   window.addEventListener('beforeunload', () => cleanupPlayer(false));
   modeEl.addEventListener('change', updateVisibility);
-  savedEl.addEventListener('change', updateVisibility);
+  savedEl.addEventListener('change', () => { updateVisibility(); renderDefaultVoice(); });
   loadOptions();
 })();
 </script>

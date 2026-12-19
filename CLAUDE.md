@@ -14,6 +14,7 @@ CosyVoice is a Python multilingual text-to-speech project supporting three model
 Windows uses a Python 3.10 `.venv` and [requirements-windows.txt](requirements-windows.txt), with PyTorch/torchaudio CUDA 12.8 wheels and CPU ONNX Runtime. Both commands expect weights at `pretrained_models/Fun-CosyVoice3-0.5B`. The smoke check also needs `asset/zero_shot_prompt.wav` (present locally, not tracked); it validates that CUDA inference produces a finite, non-silent waveform and writes `cosyvoice3-test-ru.wav`. There is no first-party unit-test runner configured.
 
 - **Windows WebUI and Russian speech:** [WINDOWS-RU.md](WINDOWS-RU.md) gives the zero-shot inputs and the sample transcript.
+- **Long-form streaming API:** [LONGFORM.md](LONGFORM.md) is the English reference for the `/longform` routes, the WebSocket protocol, flow control, and client examples for external services.
 - **Model downloads and upstream setup:** [README.md](README.md#model-download) gives the ModelScope/Hugging Face IDs and local paths; its [Conda setup](README.md#install) uses [requirements.txt](requirements.txt) for upstream development. The README describes recursive submodule setup, but this checkout tracks `third_party/Matcha-TTS` source directly; the entry scripts add it to `sys.path`.
 - **Python inference:** `python example.py` runs the example selected in [example.py](example.py). For vLLM, use the [separate environment and version pins](README.md#vllm-usage) before running `python vllm_example.py`.
 

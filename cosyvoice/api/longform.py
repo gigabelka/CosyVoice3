@@ -31,11 +31,13 @@ from cosyvoice.cli.longform import (
     LongformError,
     LongformSession,
     is_pretrained_voice,
-    is_saved_voice,
+    load_default_voice,
     parse_longform_settings,
     prepare_longform_request,
     sampling_defaults,
     sampling_overrides_supported,
+    save_default_voice,
+    saved_voice_names,
 )
 
 PAGE_PATH = Path(__file__).with_name('longform_player.html')
@@ -49,6 +51,9 @@ class LongformManager:
         self._sessions = {}
 
     def create(self, **kwargs):
+        policy = (kwargs.pop('default_voice', None) or 'auto').strip().lower()
+        if policy not in ('auto', 'off'):
+            raise LongformError('The default_voice flag must be "auto" or "off".')
         lead_seconds = kwargs.pop('lead_seconds', None) or DEFAULT_LEAD_SECONDS
         settings = parse_longform_settings(
             seed=kwargs.pop('seed', None),
@@ -64,6 +69,14 @@ class LongformManager:
             raise LongformError('LLM sampling overrides are not available for this model.')
         kwargs['seed'] = settings.seed
         kwargs['target_tokens'] = settings.target_tokens
+        mode = (kwargs.get('mode') or '').strip().lower()
+        if policy != 'off' and mode in ('zero_shot', 'cross_lingual') \
+                and not (kwargs.get('spk_id') or '').strip():
+            fallback = load_default_voice(self.model)
+            if fallback:
+                kwargs['spk_id'] = fallback
+                kwargs['prompt_wav'] = None
+                kwargs['prompt_text'] = ''
         request = prepare_longform_request(self.model, **kwargs)
         session = LongformSession(request, lead_seconds=lead_seconds, settings=settings)
         session_id = secrets.token_urlsafe(18)
@@ -124,8 +137,8 @@ class LongformManager:
         return {
             'modes': modes,
             'pretrained_voices': pretrained,
-            'saved_voices': [voice for voice, info in voices.items()
-                             if is_saved_voice(info) and not voice.startswith('longform-')],
+            'saved_voices': saved_voice_names(self.model),
+            'default_voice': load_default_voice(self.model),
             'is_cosyvoice3': is_v3,
             'defaults': {
                 'seed': DEFAULT_SEED,
@@ -151,8 +164,9 @@ def _safe_suffix(filename):
 
 
 async def _create_from_form(manager, *, tts_text, mode, spk_id, prompt_text, instruct_text,
-                            seed, lead_seconds, prompt_wav, flow_steps=None, target_tokens=None,
-                            boundary_overlap_ms=None, top_p=None, top_k=None, win_size=None, tau_r=None):
+                            seed, lead_seconds, prompt_wav, default_voice='auto', flow_steps=None,
+                            target_tokens=None, boundary_overlap_ms=None, top_p=None, top_k=None,
+                            win_size=None, tau_r=None):
     temporary = None
     try:
         reference = None
@@ -166,9 +180,9 @@ async def _create_from_form(manager, *, tts_text, mode, spk_id, prompt_text, ins
             reference = temporary
         return manager.create(mode=mode, tts_text=tts_text, spk_id=spk_id, prompt_text=prompt_text,
                               prompt_wav=reference, instruct_text=instruct_text, seed=seed,
-                              lead_seconds=lead_seconds, flow_steps=flow_steps, target_tokens=target_tokens,
-                              boundary_overlap_ms=boundary_overlap_ms, top_p=top_p, top_k=top_k,
-                              win_size=win_size, tau_r=tau_r)
+                              lead_seconds=lead_seconds, default_voice=default_voice, flow_steps=flow_steps,
+                              target_tokens=target_tokens, boundary_overlap_ms=boundary_overlap_ms, top_p=top_p,
+                              top_k=top_k, win_size=win_size, tau_r=tau_r)
     finally:
         if temporary:
             try:
@@ -192,6 +206,14 @@ def build_longform_router(manager):
     async def longform_options():
         return manager.options()
 
+    @router.post('/longform/default-voice')
+    async def set_default_voice(spk_id: str = Form('')):
+        try:
+            name = save_default_voice(manager.model, spk_id)
+        except LongformError as error:
+            _json_error(error)
+        return {'default_voice': name}
+
     @router.post('/longform/sessions')
     async def create_session(
         tts_text: str = Form(...),
@@ -201,6 +223,7 @@ def build_longform_router(manager):
         instruct_text: str = Form(''),
         seed: int | None = Form(None),
         lead_seconds: float | None = Form(None),
+        default_voice: str = Form('auto'),
         flow_steps: str | None = Form(None),
         target_tokens: str | None = Form(None),
         boundary_overlap_ms: str | None = Form(None),
@@ -214,8 +237,8 @@ def build_longform_router(manager):
             session_id, session = await _create_from_form(
                 manager, tts_text=tts_text, mode=mode, spk_id=spk_id, prompt_text=prompt_text,
                 instruct_text=instruct_text, seed=seed, lead_seconds=lead_seconds, prompt_wav=prompt_wav,
-                flow_steps=flow_steps, target_tokens=target_tokens, boundary_overlap_ms=boundary_overlap_ms,
-                top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
+                default_voice=default_voice, flow_steps=flow_steps, target_tokens=target_tokens,
+                boundary_overlap_ms=boundary_overlap_ms, top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
             )
         except LongformError as error:
             _json_error(error)
@@ -227,6 +250,7 @@ def build_longform_router(manager):
             'sample_rate': session.sample_rate,
             'segments': len(session.request.segments),
             'lead_seconds': session.lead_seconds,
+            'spk_id': session.request.voice_id,
             'settings': asdict(session.settings),
         }
 
@@ -239,6 +263,7 @@ def build_longform_router(manager):
         instruct_text: str = Form(''),
         seed: int | None = Form(None),
         lead_seconds: float | None = Form(None),
+        default_voice: str = Form('auto'),
         flow_steps: str | None = Form(None),
         target_tokens: str | None = Form(None),
         boundary_overlap_ms: str | None = Form(None),
@@ -252,8 +277,8 @@ def build_longform_router(manager):
             session_id, session = await _create_from_form(
                 manager, tts_text=tts_text, mode=mode, spk_id=spk_id, prompt_text=prompt_text,
                 instruct_text=instruct_text, seed=seed, lead_seconds=lead_seconds, prompt_wav=prompt_wav,
-                flow_steps=flow_steps, target_tokens=target_tokens, boundary_overlap_ms=boundary_overlap_ms,
-                top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
+                default_voice=default_voice, flow_steps=flow_steps, target_tokens=target_tokens,
+                boundary_overlap_ms=boundary_overlap_ms, top_p=top_p, top_k=top_k, win_size=win_size, tau_r=tau_r,
             )
         except LongformError as error:
             _json_error(error)

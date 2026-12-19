@@ -228,7 +228,7 @@ def parse_args():
     parser.add_argument('--voice', default=None, help='saved voice profile name (default: first available)')
     parser.add_argument('--prompt-wav', default=None, help='reference wav if no saved voice should be used')
     parser.add_argument('--prompt-text', default=None, help='transcript of the reference wav')
-    parser.add_argument('--steps', default='10,8,7,6,5,4,3,2', help='flow step counts for the speed sweep')
+    parser.add_argument('--steps', default='10,8,7,6,5,4', help='flow step counts for the speed sweep')
     parser.add_argument('--segment-sizes', default='80,120,180,240', help='segment sizes for the extra sweep')
     parser.add_argument('--segment-steps', default='10,6', help='flow steps used in the segment size sweep')
     parser.add_argument('--seed', type=int, default=42)

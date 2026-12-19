@@ -1,9 +1,11 @@
 """Plan, synthesize and buffer long texts in small sequential audio frames."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
+import tempfile
 import threading
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -16,7 +18,7 @@ from cosyvoice.utils.common import set_all_random_seed
 
 V3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
 DEFAULT_TARGET_TOKENS = 120
-DEFAULT_FLOW_STEPS = 5
+DEFAULT_FLOW_STEPS = 6
 DEFAULT_SEED = 9999
 MIN_TARGET_TOKENS = 32
 MAX_TARGET_TOKENS = 240
@@ -27,7 +29,7 @@ MIN_BOUNDARY_OVERLAP_MS = 0.0
 MAX_BOUNDARY_OVERLAP_MS = 50.0
 FULL_QUALITY_FLOW_STEPS = 10
 FAST_FLOW_STEPS = 6
-MIN_FLOW_STEPS = 1
+MIN_FLOW_STEPS = 4
 MAX_FLOW_STEPS = 10
 MIN_SEED = 0
 MAX_SEED = 2 ** 31 - 1
@@ -54,9 +56,10 @@ def normalize_flow_steps(value):
         try:
             value = int(value)
         except ValueError as error:
-            raise LongformError('Flow steps must be a whole number from 1 to 10.') from error
+            raise LongformError(
+                f'Flow steps must be a whole number from {MIN_FLOW_STEPS} to {MAX_FLOW_STEPS}.') from error
     if isinstance(value, bool) or not isinstance(value, int) or not MIN_FLOW_STEPS <= value <= MAX_FLOW_STEPS:
-        raise LongformError('Flow steps must be a whole number from 1 to 10.')
+        raise LongformError(f'Flow steps must be a whole number from {MIN_FLOW_STEPS} to {MAX_FLOW_STEPS}.')
     return value
 
 
@@ -177,6 +180,66 @@ def is_saved_voice(info):
 
 def is_pretrained_voice(info):
     return 'embedding' in info
+
+
+DEFAULT_VOICE_FILE = 'longform_default_voice.json'
+
+
+def is_longform_saved_voice(model, name):
+    """True if name refers to a saved voice profile that long-form sessions may use."""
+    name = (name or '').strip()
+    if not name or name.startswith('longform-'):
+        return False
+    return is_saved_voice(model.frontend.spk2info.get(name, {}))
+
+
+def saved_voice_names(model):
+    return [name for name in model.frontend.spk2info if is_longform_saved_voice(model, name)]
+
+
+def _default_voice_path(model):
+    return os.path.join(model.model_dir, DEFAULT_VOICE_FILE)
+
+
+def load_default_voice(model):
+    """Return the configured default saved voice, or '' when none is stored or usable."""
+    try:
+        with open(_default_voice_path(model), encoding='utf-8') as source:
+            name = json.load(source).get('default_voice', '')
+    except (OSError, ValueError):
+        return ''
+    name = (name or '').strip()
+    return name if is_longform_saved_voice(model, name) else ''
+
+
+def save_default_voice(model, name):
+    """Store the default saved voice, or clear it when name is empty; returns the stored name."""
+    name = (name or '').strip()
+    path = _default_voice_path(model)
+    if not name:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return ''
+    if not is_longform_saved_voice(model, name):
+        raise LongformError('The selected saved voice is not available.')
+    message = 'Could not save the default voice. Check write access to the model folder.'
+    try:
+        fd, temporary = tempfile.mkstemp(prefix='longform-default-', suffix='.tmp', dir=model.model_dir)
+    except OSError as error:
+        raise LongformError(message) from error
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            json.dump({'default_voice': name}, output)
+        os.replace(temporary, path)
+    except OSError as error:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise LongformError(message) from error
+    return name
 
 
 def plan_segments(phrases, measure_tokens=None, target_tokens=DEFAULT_TARGET_TOKENS):
