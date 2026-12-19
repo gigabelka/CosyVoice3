@@ -89,21 +89,21 @@
       <div class="settings-group">Reproducibility</div>
       <div>
         <label for="seed">Seed</label>
-        <input id="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random">
-        <div class="field-hint">Empty picks a random seed; the used value is shown below.</div>
+        <input id="seed" type="number" min="0" max="2147483647" step="1" value="9999" placeholder="Random">
+        <div class="field-hint">Clear for a random seed; the used value is shown below.</div>
       </div>
 
       <div class="settings-group">Speed and fidelity</div>
       <div>
         <label for="flowSteps">Synthesis quality</label>
         <select id="flowSteps">
-          <option value="auto" selected>Auto (adaptive)</option>
+          <option value="auto">Auto (adaptive)</option>
           <option value="10">10 steps - maximum quality</option>
           <option value="9">9 steps</option>
           <option value="8">8 steps</option>
           <option value="7">7 steps</option>
           <option value="6">6 steps</option>
-          <option value="5">5 steps</option>
+          <option value="5" selected>5 steps (default)</option>
           <option value="4">4 steps</option>
           <option value="3">3 steps</option>
           <option value="2">2 steps</option>
@@ -225,8 +225,8 @@
 
   function applySettingsDefaults() {
     const defaults = options.defaults || {};
-    seedEl.value = '';
-    flowStepsEl.value = 'auto';
+    seedEl.value = defaults.seed != null ? defaults.seed : '';
+    flowStepsEl.value = defaults.flow_steps != null ? String(defaults.flow_steps) : 'auto';
     if (defaults.target_tokens != null) targetTokensEl.value = defaults.target_tokens;
     if (defaults.boundary_overlap_ms != null) boundaryOverlapEl.value = defaults.boundary_overlap_ms;
     const samplingDefaults = defaults.sampling || {};

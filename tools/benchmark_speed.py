@@ -28,6 +28,7 @@ DEFAULT_TEXT = (
     'Для этого мы прогоним один и тот же текст несколько раз с разными настройками и сравним результаты.'
 )
 EVENT_TIMEOUT_SECONDS = 600.0
+PLAYER_BUFFER_SECONDS = 2.5  # same as BUFFER_START_SECONDS in longform_player.html
 MEL_PARAMS = dict(n_fft=1920, num_mels=80, hop_size=480, win_size=1920, fmin=0, fmax=None, center=False)
 LOGDB = 8.685889638065035  # natural log units to decibels
 
@@ -92,6 +93,7 @@ def run_stream_session(model, text, voice_kwargs, seed, target_tokens, flow_step
     timings.reset()
     started = perf_counter()
     first_audio_at = None
+    playback_start_at = None
     audio_seconds = 0.0
     segments_done = 0
     session.start()
@@ -105,6 +107,8 @@ def run_stream_session(model, text, voice_kwargs, seed, target_tokens, flow_step
                 if first_audio_at is None:
                     first_audio_at = perf_counter() - started
                 audio_seconds += len(payload) / 2 / request.sample_rate
+                if playback_start_at is None and audio_seconds >= PLAYER_BUFFER_SECONDS:
+                    playback_start_at = perf_counter() - started
                 continue
             event_type = payload.get('type')
             if event_type == 'segment' and payload.get('state') == 'end':
@@ -119,7 +123,7 @@ def run_stream_session(model, text, voice_kwargs, seed, target_tokens, flow_step
             session._thread.join(timeout=60.0)
     total = perf_counter() - started
     return {'total_seconds': total, 'rtf': total / audio_seconds if audio_seconds > 0 else float('inf'),
-            'audio_seconds': audio_seconds, 'first_audio': first_audio_at,
+            'audio_seconds': audio_seconds, 'first_audio': first_audio_at, 'playback_start': playback_start_at,
             'token2wav_seconds': timings.token2wav_seconds, 'token2wav_calls': timings.token2wav_calls,
             'llm_seconds': timings.llm_seconds, 'segments': segments_done}
 
@@ -172,6 +176,50 @@ def choose_default_voice(model):
     return best
 
 
+def run_chunk_check(model, collector, text, voice_kwargs, seed, out_dir):
+    """Synthesize one segment twice from an identical token list with different starting chunk sizes."""
+    request = prepare_longform_request(model, mode='zero_shot', tts_text=text, seed=seed,
+                                       target_tokens=DEFAULT_TARGET_TOKENS, **voice_kwargs)
+    segment_text = request.segments[0].text
+    model_input = request._model_input(segment_text)
+    collector['tokens'].clear()
+    collector['collect'] = True
+    set_all_random_seed(seed)
+    for _ in model.inference_prepared(model_input, stream=False, release_cache=False, n_timesteps=5):
+        pass
+    collector['collect'] = False
+    tokens = list(collector['tokens'])
+    if len(tokens) < 25:
+        raise RuntimeError('chunk-check: only {} speech tokens collected'.format(len(tokens)))
+    original_llm_job = model.model.llm_job
+    original_hop = model.model.token_hop_len
+
+    def fixed_llm_job(text_arg, prompt_text, llm_prompt_speech_token, llm_embedding, uuid, sampling_options=None):
+        model.model.tts_speech_token_dict[uuid] = list(tokens)
+        model.model.llm_end_dict[uuid] = True
+
+    model.model.llm_job = fixed_llm_job
+    wavs, counts = [], []
+    try:
+        for start_hop in (25, 100):
+            model.model.token_hop_len = start_hop
+            model_input = request._model_input(segment_text)
+            chunks = [output['tts_speech'] for output in
+                      model.model.tts(**model_input, stream=True, release_cache=False, n_timesteps=5)]
+            wavs.append(torch.cat(chunks, dim=-1))
+            counts.append(len(chunks))
+    finally:
+        model.model.llm_job = original_llm_job
+        model.model.token_hop_len = original_hop
+    n = min(wavs[0].shape[1], wavs[1].shape[1])
+    max_diff = (wavs[0][:, :n] - wavs[1][:, :n]).abs().max().item()
+    for name, wav in (('chunk_start25', wavs[0]), ('chunk_start100', wavs[1])):
+        sf.write(out_dir / '{}.wav'.format(name), wav.squeeze(0).cpu().numpy(), model.sample_rate)
+    print('chunk-check: start_hop=25 -> {} chunks, start_hop=100 -> {} chunks; duration {:.2f}s vs {:.2f}s; max|diff|={:.2e}'.format(
+        counts[0], counts[1], wavs[0].shape[1] / model.sample_rate, wavs[1].shape[1] / model.sample_rate, max_diff),
+        flush=True)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model_dir', default='pretrained_models/Fun-CosyVoice3-0.5B')
@@ -183,6 +231,8 @@ def parse_args():
     parser.add_argument('--segment-steps', default='10,6', help='flow steps used in the segment size sweep')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--repeat', type=int, default=2)
+    parser.add_argument('--chunk-check', action='store_true',
+                        help='compare streaming output from identical tokens with start chunk 25 vs 100')
     parser.add_argument('--text-file', default=None, help='utf-8 text to synthesize (default: built-in Russian text)')
     parser.add_argument('--out', default='benchmark-out')
     return parser.parse_args()
@@ -236,8 +286,11 @@ def main():
                 ', '.join(long_profiles)), flush=True)
 
     timings = Timings()
-    install_instrumentation(model, timings)
     collector = install_token_collector(model)
+    if args.chunk_check:
+        print('\n== chunk schedule check ==', flush=True)
+        run_chunk_check(model, collector, text, voice_kwargs, args.seed, out_dir)
+    install_instrumentation(model, timings)
 
     steps = [normalize_flow_steps(k) for k in parse_int_list(args.steps, '--steps')]
     segment_sizes = parse_int_list(args.segment_sizes, '--segment-sizes')
@@ -254,17 +307,17 @@ def main():
                 for _ in range(max(1, args.repeat))]
         best = min(runs, key=lambda item: item['total_seconds'])
         rows.append({'group': 'steps', 'param': k, 'steps': k, 'best': best, 'runs': runs})
-        print('steps={:<2d} total={:.2f}s rtf={:.3f} first_audio={:.2f}s token2wav={:.2f}s llm={:.2f}s segments={}'.format(
-            k, best['total_seconds'], best['rtf'], best['first_audio'], best['token2wav_seconds'],
-            best['llm_seconds'], best['segments']), flush=True)
+        print('steps={:<2d} total={:.2f}s rtf={:.3f} first_audio={:.2f}s play_start={:.2f}s token2wav={:.2f}s segments={}'.format(
+            k, best['total_seconds'], best['rtf'], best['first_audio'], best['playback_start'],
+            best['token2wav_seconds'], best['segments']), flush=True)
 
     print('\n== part A2: segment sizes ==', flush=True)
     for size in segment_sizes:
         for k in segment_steps:
             best = run_stream_session(model, text, voice_kwargs, args.seed, size, k, timings)
             rows.append({'group': 'segment', 'param': size, 'steps': k, 'best': best, 'runs': [best]})
-            print('segment={:<3d} steps={:<2d} total={:.2f}s rtf={:.3f} first_audio={:.2f}s token2wav={:.2f}s'.format(
-                size, k, best['total_seconds'], best['rtf'], best['first_audio'], best['token2wav_seconds']),
+            print('segment={:<3d} steps={:<2d} total={:.2f}s rtf={:.3f} first_audio={:.2f}s play_start={:.2f}s'.format(
+                size, k, best['total_seconds'], best['rtf'], best['first_audio'], best['playback_start']),
                 flush=True)
 
     fast_steps, slow_steps = min(steps), max(steps)
@@ -325,14 +378,15 @@ def write_report(out_dir, rows, quality_rows, reference_k, sample_rate, text):
     lines = ['# CosyVoice3 speed benchmark', '',
              'Sample rate: {} Hz. Best of repeats is shown.'.format(sample_rate), '',
              '## Part A: long-form sessions (real UI path)', '',
-             '| group | param | flow steps | total s | RTF | first audio s | token2wav s | LLM s | segments | repeats s |',
-             '|---|---|---|---|---|---|---|---|---|---|']
+             '| group | param | flow steps | total s | RTF | first audio s | playback start s | token2wav s | LLM s | segments | repeats s |',
+             '|---|---|---|---|---|---|---|---|---|---|---|']
     for row in rows:
         best = row['best']
         repeats = ', '.join('{:.2f}'.format(item['total_seconds']) for item in row['runs'])
-        lines.append('| {} | {} | {} | {:.2f} | {:.3f} | {:.2f} | {:.2f} | {:.2f} | {} | {} |'.format(
+        lines.append('| {} | {} | {} | {:.2f} | {:.3f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {} | {} |'.format(
             row['group'], row['param'], row['steps'], best['total_seconds'], best['rtf'],
-            best['first_audio'], best['token2wav_seconds'], best['llm_seconds'], best['segments'], repeats))
+            best['first_audio'], best['playback_start'], best['token2wav_seconds'], best['llm_seconds'],
+            best['segments'], repeats))
     lines += ['', '## Part B: identical LLM tokens, reference = {} steps'.format(reference_k), '',
               'WAV files: steps_<k>.wav next to this report.', '',
               '| flow steps | tokens match reference | mean abs d log-mel, dB | token2wav s |', '|---|---|---|---|']

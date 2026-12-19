@@ -16,6 +16,8 @@ from cosyvoice.utils.common import set_all_random_seed
 
 V3_PROMPT_PREFIX = 'You are a helpful assistant.<|endofprompt|>'
 DEFAULT_TARGET_TOKENS = 120
+DEFAULT_FLOW_STEPS = 5
+DEFAULT_SEED = 9999
 MIN_TARGET_TOKENS = 32
 MAX_TARGET_TOKENS = 240
 DEFAULT_LEAD_SECONDS = 90.0

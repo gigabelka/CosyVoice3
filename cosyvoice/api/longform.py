@@ -17,7 +17,9 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from cosyvoice.cli.cosyvoice import CosyVoice3
 from cosyvoice.cli.longform import (
     DEFAULT_BOUNDARY_OVERLAP_MS,
+    DEFAULT_FLOW_STEPS,
     DEFAULT_LEAD_SECONDS,
+    DEFAULT_SEED,
     DEFAULT_TARGET_TOKENS,
     MAX_BOUNDARY_OVERLAP_MS,
     MAX_TARGET_TOKENS,
@@ -126,7 +128,8 @@ class LongformManager:
                              if is_saved_voice(info) and not voice.startswith('longform-')],
             'is_cosyvoice3': is_v3,
             'defaults': {
-                'seed': None,
+                'seed': DEFAULT_SEED,
+                'flow_steps': DEFAULT_FLOW_STEPS,
                 'target_tokens': DEFAULT_TARGET_TOKENS,
                 'boundary_overlap_ms': DEFAULT_BOUNDARY_OVERLAP_MS,
                 'sampling': defaults,
