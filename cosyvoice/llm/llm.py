@@ -157,7 +157,12 @@ class TransformerLM(torch.nn.Module):
             sampling_options: dict | None = None,
     ):
         if ignore_eos is True:
-            weighted_scores[self.speech_token_size] = -float('inf')
+            # Mask every stop/special token, not only the first one.  CosyVoice3
+            # reserves a whole block of them (speech_token_size..+199); letting
+            # another one win before min_len ends the segment with no usable
+            # speech tokens, and HiFi-GAN then fails on a sub-kernel-sized chunk.
+            for token_id in self.stop_token_ids:
+                weighted_scores[token_id] = -float('inf')
         options = sampling_options or {}
         top_ids = self.sampling(weighted_scores, decoded_tokens, sampling, **options)
         return top_ids
