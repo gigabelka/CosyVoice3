@@ -50,4 +50,4 @@ compile_commands.json
 *_pb2.py
 *.tar
 # Local Python virtual environment
-/.venv/
+.venv/Lib/
